@@ -9,3 +9,7 @@ pluginManagement {
 dependencyResolutionManagement { repositories { google(); mavenCentral() } }
 rootProject.name = "MCStatus"
 include(":app")
+
+// Unique build-file names so stray or mixed-up "build.gradle.kts" files are ignored.
+rootProject.buildFileName = "root.gradle.kts"
+project(":app").buildFileName = "app.gradle.kts"
