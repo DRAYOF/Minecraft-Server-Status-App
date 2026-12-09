@@ -1,6 +1,5 @@
 # MC Status
-Android app (Kotlin + Compose) that checks a Java Edition Minecraft server: MOTD, version, players, latency, and the full player list if the server has `enable-query=true`.
+Android app (Kotlin + Compose) for checking Java Edition Minecraft servers, with join/leave notifications.
 
-## Build the APK
-**Option A - no setup (GitHub):** push this folder to a new GitHub repo, open the Actions tab, run "Build APK", and download `mc-status-apk` from the run's Artifacts.
-**Option B - Android Studio:** File > Open this folder, then Build > Build APK(s).
+Build files: `settings.gradle.kts` (plugin versions) and `app/app.gradle.kts` (the app module).
+Build the APK with the "Build APK" GitHub Actions workflow, or open the folder in Android Studio.
