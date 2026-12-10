@@ -23,6 +23,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -83,7 +84,7 @@ class MainActivity : ComponentActivity() {
         if (!sv.notify) return
         val updated = list.map { if (it.id == id) it.copy(notify = false) else it }
         ServerStore.save(this, updated)
-        if (updated.none { it.notify }) stopService(Intent(this, MonitorService::class.java))
+        if (updated.none { it.notify || it.record }) stopService(Intent(this, MonitorService::class.java))
         storeVersion.intValue++
         Toast.makeText(this, "Alerts turned off for ${sv.name}", Toast.LENGTH_LONG).show()
     }
@@ -130,6 +131,7 @@ fun App() {
     var showSettings by remember { mutableStateOf(false) }
     var refreshTick by remember { mutableIntStateOf(0) }
     var refreshing by remember { mutableStateOf(false) }
+    var histTick by remember { mutableIntStateOf(0) }
     val storeVer by storeVersion
 
     // Pick up changes made outside the UI (e.g. alerts turned off by tapping a notification).
@@ -137,10 +139,20 @@ fun App() {
 
     fun update(list: List<Server>) { servers = list; ServerStore.save(ctx, list) }
 
+    // The background watcher runs whenever any server has alerts or history recording on.
+    fun syncService() {
+        val svc = Intent(ctx, MonitorService::class.java)
+        if (servers.any { it.notify || it.record }) ContextCompat.startForegroundService(ctx, svc) else ctx.stopService(svc)
+    }
+
     fun setNotify(id: String, on: Boolean) {
         update(servers.map { if (it.id == id) it.copy(notify = on) else it })
-        val svc = Intent(ctx, MonitorService::class.java)
-        if (servers.any { it.notify }) ContextCompat.startForegroundService(ctx, svc) else ctx.stopService(svc)
+        syncService()
+    }
+
+    fun setRecord(id: String, on: Boolean) {
+        update(servers.map { if (it.id == id) it.copy(record = on) else it })
+        syncService()
     }
 
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -157,12 +169,12 @@ fun App() {
 
     // Make sure the watcher is running if any server has alerts on.
     LaunchedEffect(Unit) {
-        if (servers.any { it.notify })
+        if (servers.any { it.notify || it.record })
             ContextCompat.startForegroundService(ctx, Intent(ctx, MonitorService::class.java))
     }
 
     // Refresh every server every 10s; the open server also tries the full player list.
-    LaunchedEffect(servers.map { it.id to it.address }, selectedId, fg, refreshTick) {
+    LaunchedEffect(servers.map { Triple(it.id, it.address, it.record) }, selectedId, fg, refreshTick) {
         if (!fg) return@LaunchedEffect // no polling while the app is in the background
         while (true) {
             refreshing = true
@@ -171,6 +183,10 @@ fun App() {
                     async(Dispatchers.IO) {
                         val (h, p) = parseAddress(sv.address)
                         val r = runCatching { McPing.fetch(h, p, sv.id == selectedId) }
+                        r.getOrNull()?.let { res ->
+                            if (sv.record && (res.fullPlayerList || res.players.size >= res.online))
+                                Sessions.observe(ctx, sv.id, res.players)
+                        }
                         statuses[sv.id] = r.fold(
                             { UiState.Ok(it) },
                             { UiState.Err(it.message ?: it.javaClass.simpleName) },
@@ -225,11 +241,40 @@ fun App() {
             Text(sel.name, style = MaterialTheme.typography.headlineMedium)
             Text(sel.address, color = Dim)
             Spacer(Modifier.height(16.dp))
+            val scope = rememberCoroutineScope()
+            val hist by produceState<History?>(null, sel.id, st, histTick) {
+                value = withContext(Dispatchers.IO) { Sessions.history(ctx, sel.id) }
+            }
+            var confirmClear by remember { mutableStateOf(false) }
+            val historyBlock: LazyListScope.() -> Unit = {
+                historyItems(hist, sel.record, (st as? UiState.Ok)?.s, { on -> setRecord(sel.id, on) }, { confirmClear = true })
+            }
             when (st) {
-                is UiState.Ok -> Result(st.s)
-                is UiState.Err -> Text("Can't reach server: ${st.msg}", color = Dim)
+                is UiState.Ok -> Result(st.s, historyBlock)
+                is UiState.Err -> LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    item { Text("Can't reach server: ${st.msg}", color = Dim) }
+                    historyBlock()
+                }
                 null -> CircularProgressIndicator()
             }
+            if (confirmClear) AlertDialog(
+                onDismissRequest = { confirmClear = false },
+                containerColor = PanelColor, titleContentColor = White, textContentColor = White,
+                title = { Text("Clear history?") },
+                text = { Text("Deletes every recorded session for ${sel.name}. This can't be undone.") },
+                confirmButton = {
+                    Row {
+                        TextButton(onClick = { confirmClear = false }) { Text("Cancel") }
+                        TextButton(onClick = {
+                            confirmClear = false
+                            scope.launch {
+                                withContext(Dispatchers.IO) { Sessions.clear(ctx, sel.id) }
+                                histTick++
+                            }
+                        }) { Text("Clear") }
+                    }
+                },
+            )
         }
     }
 
@@ -241,11 +286,14 @@ fun App() {
                 val name = n.ifBlank { a }
                 if (d == null) update(servers + Server(UUID.randomUUID().toString(), name, a))
                 else update(servers.map { if (it.id == d.id) it.copy(name = name, address = a) else it })
+                syncService()
                 dialogOpen = false
             },
             onDelete = if (d == null) null else ({
                 update(servers.filter { it.id != d.id })
                 statuses.remove(d.id)
+                Thread { Sessions.clear(ctx, d.id) }.start()
+                syncService()
                 if (selectedId == d.id) selectedId = null
                 dialogOpen = false
             }),
@@ -310,7 +358,7 @@ fun Stat(k: String, v: String) = Row(Modifier.fillMaxWidth().padding(vertical = 
 }
 
 @Composable
-fun Result(s: ServerStatus) {
+fun Result(s: ServerStatus, history: LazyListScope.() -> Unit = {}) {
     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             Panel {
@@ -361,6 +409,7 @@ fun Result(s: ServerStatus) {
                 }
             }
         }
+        history()
     }
 }
 
