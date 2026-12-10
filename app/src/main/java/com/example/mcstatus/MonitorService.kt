@@ -126,8 +126,15 @@ class MonitorService : Service() {
                 if (complete) {
                     val cur = s.players.toSet()
                     t.prev?.let { p ->
-                        (cur - p).forEach { alert(sv, "$it joined", tail) }
-                        (p - cur).forEach { alert(sv, "$it left", tail) }
+                        val joined = cur - p
+                        val left = p - cur
+                        if (joined.isNotEmpty() || left.isNotEmpty()) {
+                            // Show the member name next to merged usernames, e.g. "Bobby (Robert) joined".
+                            val alias = runCatching { Sessions.aliases(this, sv.id) }.getOrDefault(emptyMap())
+                            fun label(n: String) = alias[n]?.let { "$n ($it)" } ?: n
+                            joined.forEach { alert(sv, "${label(it)} joined", tail) }
+                            left.forEach { alert(sv, "${label(it)} left", tail) }
+                        }
                     }
                     t.prev = cur
                 } else {

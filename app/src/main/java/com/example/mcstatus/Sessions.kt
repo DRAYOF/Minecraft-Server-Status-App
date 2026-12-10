@@ -9,6 +9,7 @@ import java.util.TimeZone
 /** Per-member summary built from recorded sessions. */
 class MemberStats(
     val name: String,
+    val usernames: List<String>, // every in-game name merged into this member (just [name] if unmerged)
     val sessions: Int,
     val totalMs: Long,
     val lastStart: Long,
@@ -21,7 +22,7 @@ class MemberStats(
 
 class History(val since: Long?, val sessionCount: Int, val members: List<MemberStats>)
 
-internal class SessionDb(ctx: Context) : SQLiteOpenHelper(ctx, "sessions.db", null, 1) {
+internal class SessionDb(ctx: Context) : SQLiteOpenHelper(ctx, "sessions.db", null, 2) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             "CREATE TABLE sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, server_id TEXT NOT NULL, " +
@@ -30,9 +31,18 @@ internal class SessionDb(ctx: Context) : SQLiteOpenHelper(ctx, "sessions.db", nu
         )
         db.execSQL("CREATE INDEX idx_sessions_server ON sessions(server_id, player)")
         db.execSQL("CREATE TABLE meta (server_id TEXT PRIMARY KEY, last_obs INTEGER NOT NULL)")
+        createMerges(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+    /** Maps an in-game username to the member (real person) it belongs to, per server. */
+    private fun createMerges(db: SQLiteDatabase) = db.execSQL(
+        "CREATE TABLE IF NOT EXISTS merges (server_id TEXT NOT NULL, player TEXT NOT NULL, " +
+            "member TEXT NOT NULL, PRIMARY KEY(server_id, player))"
+    )
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) createMerges(db)
+    }
 
     override fun onOpen(db: SQLiteDatabase) {
         // Keep a year of history.
@@ -101,19 +111,107 @@ object Sessions {
         db.execSQL("DELETE FROM meta WHERE server_id=?", arrayOf<Any>(serverId))
     }
 
+    /** Removes everything stored for a deleted server, including its merged members. */
+    @Synchronized
+    fun forget(ctx: Context, serverId: String) {
+        clear(ctx, serverId)
+        db(ctx).execSQL("DELETE FROM merges WHERE server_id=?", arrayOf<Any>(serverId))
+    }
+
+    /** username -> member name, for usernames that have been merged. */
+    private fun merges(db: SQLiteDatabase, serverId: String): Map<String, String> {
+        val m = HashMap<String, String>()
+        db.rawQuery("SELECT player, member FROM merges WHERE server_id=?", arrayOf(serverId)).use { c ->
+            while (c.moveToNext()) m[c.getString(0)] = c.getString(1)
+        }
+        return m
+    }
+
+    /** username -> member name for merged usernames, e.g. to label join/leave alerts. */
+    @Synchronized
+    fun aliases(ctx: Context, serverId: String): Map<String, String> = merges(db(ctx), serverId)
+
+    /** Member names currently in use and the usernames behind each one. */
+    private fun groups(db: SQLiteDatabase, serverId: String): Map<String, Set<String>> {
+        val alias = merges(db, serverId)
+        val g = HashMap<String, MutableSet<String>>()
+        db.rawQuery("SELECT DISTINCT player FROM sessions WHERE server_id=?", arrayOf(serverId)).use { c ->
+            while (c.moveToNext()) {
+                val p = c.getString(0)
+                g.getOrPut(alias[p] ?: p) { mutableSetOf() }.add(p)
+            }
+        }
+        for ((p, m) in alias) g.getOrPut(m) { mutableSetOf() }.add(p)
+        return g
+    }
+
+    /**
+     * Merges the given members into one member called [name]. Every username behind them (including
+     * ones merged earlier) now counts toward [name], for past and future sessions.
+     * Returns an error message, or null on success.
+     */
+    @Synchronized
+    fun merge(ctx: Context, serverId: String, members: Collection<String>, name: String): String? {
+        val target = name.trim()
+        if (target.isEmpty()) return "Enter a name for the member."
+        val db = db(ctx)
+        val g = groups(db, serverId)
+        // A name already used by someone outside this merge would mix two people together.
+        if (target in g && target !in members) return "\"$target\" is already another member. Pick a different name."
+        val usernames = members.flatMap { g[it] ?: setOf(it) }.toSet()
+        db.beginTransaction()
+        try {
+            for (p in usernames) {
+                if (p == target) db.execSQL("DELETE FROM merges WHERE server_id=? AND player=?", arrayOf<Any>(serverId, p))
+                else db.execSQL("INSERT OR REPLACE INTO merges(server_id, player, member) VALUES(?,?,?)",
+                    arrayOf<Any>(serverId, p, target))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return null
+    }
+
+    /** Splits a merged member back into its separate usernames. */
+    @Synchronized
+    fun split(ctx: Context, serverId: String, member: String) {
+        db(ctx).execSQL("DELETE FROM merges WHERE server_id=? AND member=?", arrayOf<Any>(serverId, member))
+    }
+
     @Synchronized
     fun history(ctx: Context, serverId: String, now: Long = System.currentTimeMillis()): History {
         val db = db(ctx)
         val gap = gapMs(ctx)
-        val rows = LinkedHashMap<String, MutableList<LongArray>>() // player -> [start, end, open]
+        val alias = merges(db, serverId)
+        val rows = LinkedHashMap<String, MutableList<LongArray>>() // member -> [start, end, open]
+        val names = HashMap<String, MutableSet<String>>()          // member -> usernames seen
         db.rawQuery(
-            "SELECT player, start_ms, end_ms, open FROM sessions WHERE server_id=? " +
-                "ORDER BY player COLLATE NOCASE, start_ms",
+            "SELECT player, start_ms, end_ms, open FROM sessions WHERE server_id=? ORDER BY start_ms",
             arrayOf(serverId)
         ).use { c ->
-            while (c.moveToNext())
-                rows.getOrPut(c.getString(0)) { mutableListOf() }
-                    .add(longArrayOf(c.getLong(1), c.getLong(2), c.getLong(3)))
+            while (c.moveToNext()) {
+                val p = c.getString(0)
+                val m = alias[p] ?: p
+                names.getOrPut(m) { mutableSetOf() }.add(p)
+                rows.getOrPut(m) { mutableListOf() }.add(longArrayOf(c.getLong(1), c.getLong(2), c.getLong(3)))
+            }
+        }
+        // Merged usernames not seen yet still show on the member's card.
+        for ((p, m) in alias) if (m in names) names.getValue(m).add(p)
+        // Fold overlapping sessions (one person on two accounts at once) so time is counted once.
+        for (e in rows.entries) {
+            val list = e.value
+            if (names[e.key]!!.size < 2) continue
+            val out = mutableListOf<LongArray>()
+            for (s in list) {
+                val cur = out.lastOrNull()
+                if (cur != null && s[0] <= cur[1]) {
+                    if (s[1] >= cur[1]) { cur[1] = s[1]; cur[2] = s[2] }
+                    else if (s[2] == 1L) cur[2] = 1L
+                } else out.add(s.copyOf())
+            }
+            e.setValue(out)
         }
         var minStart = Long.MAX_VALUE
         var total = 0
@@ -151,7 +249,7 @@ object Sessions {
             }
             val last = list.last()
             MemberStats(
-                name, list.size, totalMs, last[0], last[1],
+                name, names[name]!!.sortedWith(String.CASE_INSENSITIVE_ORDER), list.size, totalMs, last[0], last[1],
                 last[2] == 1L && now - last[1] <= gap,
                 hours, if (best >= 0) best else null, maxOf(days.size, 1),
             )

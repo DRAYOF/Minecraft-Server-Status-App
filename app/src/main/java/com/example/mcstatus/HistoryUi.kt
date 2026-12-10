@@ -4,9 +4,12 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -54,13 +57,15 @@ fun HourBars(hours: LongArray) {
 }
 
 @Composable
-fun MemberCard(m: MemberStats) {
+fun MemberCard(m: MemberStats, onMerge: () -> Unit, onSplit: () -> Unit) {
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
     Panel {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(m.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
             if (m.online) Text("● online now", style = MaterialTheme.typography.bodySmall)
         }
+        if (m.usernames.size > 1 || m.usernames.firstOrNull() != m.name)
+            Text("Usernames: " + m.usernames.joinToString(", "), style = MaterialTheme.typography.bodySmall, color = dim)
         Text(
             if (m.online) "Here since ${fmtWhen(m.lastStart)} (${fmtDur(m.lastEnd - m.lastStart)} so far)"
             else "Last seen ${fmtWhen(m.lastEnd)} · stayed ${fmtDur(m.lastEnd - m.lastStart)}",
@@ -78,7 +83,76 @@ fun MemberCard(m: MemberStats) {
         } else {
             Text("Collecting data… ${m.sessions} of $MIN_SESSIONS sessions so far", color = dim)
         }
+        Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.End) {
+            if (m.usernames.size > 1 || m.usernames.firstOrNull() != m.name)
+                TextButton(onClick = onSplit) { Text("Split") }
+            TextButton(onClick = onMerge) { Text("Merge…") }
+        }
     }
+}
+
+/**
+ * Picks which other members belong to the same person as [base], and the name to show for them.
+ * [onSave] gets the chosen member names (including [base]) and the display name.
+ */
+@Composable
+fun MergeDialog(
+    base: MemberStats,
+    all: List<MemberStats>,
+    error: String?,
+    onSave: (Set<String>, String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val dim = MaterialTheme.colorScheme.onSurfaceVariant
+    var name by remember(base.name) { mutableStateOf(base.name) }
+    var picked by remember(base.name) { mutableStateOf(setOf<String>()) }
+    val others = all.filter { it.name != base.name }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = PanelColor,
+        titleContentColor = MaterialTheme.colorScheme.onSurface,
+        textContentColor = MaterialTheme.colorScheme.onSurface,
+        title = { Text("Merge with ${base.name}") },
+        text = {
+            Column {
+                Text(
+                    "Tick the usernames that belong to the same person. Their playtime is combined, " +
+                        "and time when two of them were online together counts once.",
+                    style = MaterialTheme.typography.bodySmall, color = dim,
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(name, { name = it }, label = { Text("Member name") }, singleLine = true)
+                if (error != null) Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                Spacer(Modifier.height(8.dp))
+                if (others.isEmpty()) Text("No other members recorded yet.", color = dim)
+                Column(Modifier.heightIn(max = 280.dp).verticalScroll(rememberScrollState())) {
+                    for (o in others) {
+                        val on = o.name in picked
+                        Row(
+                            Modifier.fillMaxWidth().clickable { picked = if (on) picked - o.name else picked + o.name },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(checked = on, onCheckedChange = { picked = if (it) picked + o.name else picked - o.name })
+                            Column {
+                                Text(o.name)
+                                if (o.usernames.size > 1 || o.usernames.firstOrNull() != o.name)
+                                    Text(o.usernames.joinToString(", "), style = MaterialTheme.typography.bodySmall, color = dim)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Row {
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+                TextButton(
+                    onClick = { onSave(picked + base.name, name.trim()) },
+                    enabled = name.isNotBlank() && (picked.isNotEmpty() || name.trim() != base.name),
+                ) { Text("Save") }
+            }
+        },
+    )
 }
 
 fun LazyListScope.historyItems(
@@ -87,6 +161,8 @@ fun LazyListScope.historyItems(
     status: ServerStatus?,
     onRecord: (Boolean) -> Unit,
     onClear: () -> Unit,
+    onMerge: (MemberStats) -> Unit,
+    onSplit: (MemberStats) -> Unit,
 ) {
     item {
         Panel {
@@ -109,7 +185,8 @@ fun LazyListScope.historyItems(
             Spacer(Modifier.height(8.dp))
             Text(
                 "Times are measured at each check, so lengths are accurate to about your check interval. " +
-                    "Averages appear after $MIN_SESSIONS sessions per member.",
+                    "Averages appear after $MIN_SESSIONS sessions per member. " +
+                    "Use Merge… to combine usernames that belong to the same person.",
                 style = MaterialTheme.typography.bodySmall, color = dim,
             )
             if (recording && status != null && !status.fullPlayerList && status.online > status.players.size) {
@@ -129,5 +206,5 @@ fun LazyListScope.historyItems(
             }
         }
     }
-    if (hist != null) items(hist.members, key = { "m:" + it.name }) { MemberCard(it) }
+    if (hist != null) items(hist.members, key = { "m:" + it.name }) { MemberCard(it, { onMerge(it) }, { onSplit(it) }) }
 }
