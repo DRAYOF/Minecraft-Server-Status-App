@@ -496,6 +496,27 @@ fun SettingsScreen(onBack: () -> Unit) {
                 style = MaterialTheme.typography.bodySmall, color = Dim,
             )
         }
+
+        Panel {
+            Text("Persistent notification", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Android requires a small notification while the app watches in the background. It is silent, minimized and shows no server count. You can hide it completely below; the watcher keeps running.",
+                style = MaterialTheme.typography.bodySmall, color = Dim,
+            )
+            Spacer(Modifier.height(12.dp))
+            OutlinedButton(onClick = {
+                runCatching {
+                    ctx.startActivity(
+                        Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, ctx.packageName)
+                            .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, "monitor_min")
+                    )
+                }
+            }, modifier = Modifier.fillMaxWidth(), border = BorderStroke(1.dp, LineColor)) {
+                Text("Hide persistent notification")
+            }
+        }
     }
 }
 

@@ -59,7 +59,7 @@ object McPing {
     }
 
     /** Java Edition Server List Ping. */
-    private fun ping(host: String, port: Int): ServerStatus {
+    private fun ping(host: String, port: Int, measureLatency: Boolean): ServerStatus {
         Socket().use { s ->
             s.connect(InetSocketAddress(host, port), 5000)
             s.soTimeout = 5000
@@ -88,7 +88,7 @@ object McPing {
             else (0 until sample.length()).map { sample.getJSONObject(it).optString("name") }
             val ver = j.optJSONObject("version")
 
-            val latency = try {
+            val latency = if (!measureLatency) null else try {
                 val t0 = System.currentTimeMillis()
                 val p = ByteArrayOutputStream().also { writeVarInt(it, 0x01) }
                 DataOutputStream(p).writeLong(t0)
@@ -112,8 +112,8 @@ object McPing {
         }
     }
 
-    fun fetch(host: String, port: Int, tryQuery: Boolean = true): ServerStatus {
-        val base = ping(host, port)
+    fun fetch(host: String, port: Int, tryQuery: Boolean = true, withPing: Boolean = true): ServerStatus {
+        val base = ping(host, port, withPing)
         if (!tryQuery) return base
         val q = queryFull(host, port) ?: return base
         val (stats, names) = q

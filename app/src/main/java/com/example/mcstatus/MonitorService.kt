@@ -1,17 +1,22 @@
 package com.example.mcstatus
 
 import android.app.*
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
-import android.net.Uri
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import java.util.Calendar
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -22,20 +27,36 @@ class MonitorService : Service() {
     private var job: Job? = null
     private val nextId = AtomicInteger(100)
 
+    // Lets the sleep end early when settings change, instead of waking up on a timer to check.
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+    private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> wake.trySend(Unit) }
+    private val powerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context?, i: Intent?) { wake.trySend(Unit) }
+    }
+
     private class Track {
         var prev: Set<String>? = null
         var count = -1
         var lastFull = false
-        var loops = 0
+        var lastQueryTry = 0L
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        getSharedPreferences("mc", 0).registerOnSharedPreferenceChangeListener(prefsListener)
+        ContextCompat.registerReceiver(
+            this, powerReceiver, IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         createChannels()
         val active = ServerStore.load(this).filter { it.notify }
         ServiceCompat.startForeground(
-            this, 1, ongoing(active, null),
+            this, 1, ongoing(),
             if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
         )
         if (active.isEmpty()) { stopSelf(); return START_NOT_STICKY }
@@ -45,23 +66,20 @@ class MonitorService : Service() {
 
     private suspend fun monitor() {
         val tracks = ConcurrentHashMap<String, Track>()
-        var shown = ""
         while (currentCoroutineContext().isActive) {
             val active = ServerStore.load(this).filter { it.notify }
             if (active.isEmpty()) { stopSelf(); return }
-            val cfg = SettingsStore.load(this)
-            val note = pauseReason(cfg)
-            val label = active.joinToString { it.name } + (note?.let { " · $it" } ?: "")
-            if (label != shown) { shown = label; nm().notify(1, ongoing(active, note)) }
-            if (note == null) {
+            val paused = pauseReason(SettingsStore.load(this)) != null
+            if (!paused) {
                 tracks.keys.retainAll(active.map { it.id }.toSet())
+                // All servers are checked together so the radio wakes once per round.
                 coroutineScope {
                     active.map { sv -> async { check(sv, tracks.getOrPut(sv.id) { Track() }) } }.awaitAll()
                 }
             } else {
                 tracks.clear() // re-baseline after a pause so nothing is announced late
             }
-            sleepInterval(if (note != null) 60_000L else Long.MAX_VALUE)
+            sleepInterval(if (paused) 60_000L else Long.MAX_VALUE)
         }
     }
 
@@ -81,34 +99,35 @@ class MonitorService : Service() {
         return null
     }
 
-    /** Sleeps for the configured interval, re-reading settings so changes apply quickly. */
+    /** One sleep for the whole interval; ends early only if settings or Battery Saver change. */
     private suspend fun sleepInterval(capMs: Long) {
-        var waited = 0L
-        while (true) {
-            val cfg = SettingsStore.load(this)
-            val saver = (getSystemService(Context.POWER_SERVICE) as PowerManager).isPowerSaveMode
-            val factor = if (cfg.slowOnSaver && saver) 4 else 1
-            val target = minOf(cfg.intervalSec * 1000L * factor, capMs)
-            if (waited >= target) return
-            delay(5_000)
-            waited += 5_000
-        }
+        wake.tryReceive() // drop stale signals
+        val cfg = SettingsStore.load(this)
+        val saver = (getSystemService(Context.POWER_SERVICE) as PowerManager).isPowerSaveMode
+        val factor = if (cfg.slowOnSaver && saver) 4 else 1
+        val target = minOf(cfg.intervalSec * 1000L * factor, capMs)
+        withTimeoutOrNull(target) { wake.receive() }
     }
 
     private fun check(sv: Server, t: Track) {
         val (host, port) = parseAddress(sv.address)
-        runCatching { McPing.fetch(host, port, t.lastFull || t.loops % 20 == 0) }.onSuccess { s ->
+        // The extra full-list (query) attempt costs a UDP timeout, so only retry it every 5 minutes.
+        val now = System.currentTimeMillis()
+        val tryQuery = t.lastFull || now - t.lastQueryTry > 5 * 60_000L
+        if (!t.lastFull && tryQuery) t.lastQueryTry = now
+        // withPing = false: skip the latency round trip, which alerts don't need.
+        runCatching { McPing.fetch(host, port, tryQuery, withPing = false) }.onSuccess { s ->
             t.lastFull = s.fullPlayerList
             // Names are reliable only with the full list (query) or when the sample covers everyone.
             val complete = s.fullPlayerList || s.players.size >= s.online
             val tail = "${sv.name} · ${s.online}/${s.max} online"
             if (complete) {
-                val now = s.players.toSet()
+                val cur = s.players.toSet()
                 t.prev?.let { p ->
-                    (now - p).forEach { alert(sv, "$it joined", tail) }
-                    (p - now).forEach { alert(sv, "$it left", tail) }
+                    (cur - p).forEach { alert(sv, "$it joined", tail) }
+                    (p - cur).forEach { alert(sv, "$it left", tail) }
                 }
-                t.prev = now
+                t.prev = cur
             } else {
                 if (t.count >= 0 && s.online != t.count)
                     alert(sv, "Player count changed", "${sv.name}: ${t.count} → ${s.online} online")
@@ -116,21 +135,20 @@ class MonitorService : Service() {
             }
             t.count = s.online
         }
-        t.loops++
     }
 
     private fun open() = PendingIntent.getActivity(
         this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
     )
 
-    private fun ongoing(active: List<Server>, note: String?) = Notification.Builder(this, "monitor")
+    /** Android requires a notification for background watching; this one is silent, minimized, and generic. */
+    private fun ongoing() = Notification.Builder(this, "monitor_min")
         .setSmallIcon(R.drawable.ic_notification)
-        .setContentTitle(
-            when (active.size) { 0 -> "Monitoring"; 1 -> "Watching 1 server"; else -> "Watching ${active.size} servers" }
-        )
-        .setContentText(active.joinToString { it.name } + (note?.let { " · $it" } ?: ""))
+        .setContentTitle("MC Status")
+        .setContentText("Alerts on")
         .setContentIntent(open())
         .setOngoing(true)
+        .setShowWhen(false)
         .build()
 
     /** Tapping an alert opens the app and turns alerts off for that server. */
@@ -155,9 +173,18 @@ class MonitorService : Service() {
     private fun nm() = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
     private fun createChannels() {
-        nm().createNotificationChannel(NotificationChannel("monitor", "Monitoring status", NotificationManager.IMPORTANCE_LOW))
+        nm().deleteNotificationChannel("monitor") // old, louder channel from earlier versions
+        nm().createNotificationChannel(
+            NotificationChannel("monitor_min", "Background watcher", NotificationManager.IMPORTANCE_MIN)
+                .apply { setShowBadge(false) }
+        )
         nm().createNotificationChannel(NotificationChannel("alerts", "Player joins & leaves", NotificationManager.IMPORTANCE_DEFAULT))
     }
 
-    override fun onDestroy() { scope.cancel(); super.onDestroy() }
+    override fun onDestroy() {
+        runCatching { getSharedPreferences("mc", 0).unregisterOnSharedPreferenceChangeListener(prefsListener) }
+        runCatching { unregisterReceiver(powerReceiver) }
+        scope.cancel()
+        super.onDestroy()
+    }
 }
