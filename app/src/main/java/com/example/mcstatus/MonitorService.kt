@@ -54,7 +54,7 @@ class MonitorService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         createChannels()
-        val active = ServerStore.load(this).filter { it.notify }
+        val active = ServerStore.load(this).filter { it.notify || it.record }
         ServiceCompat.startForeground(
             this, 1, ongoing(),
             if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
@@ -67,7 +67,7 @@ class MonitorService : Service() {
     private suspend fun monitor() {
         val tracks = ConcurrentHashMap<String, Track>()
         while (currentCoroutineContext().isActive) {
-            val active = ServerStore.load(this).filter { it.notify }
+            val active = ServerStore.load(this).filter { it.notify || it.record }
             if (active.isEmpty()) { stopSelf(); return }
             val paused = pauseReason(SettingsStore.load(this)) != null
             if (!paused) {
@@ -115,25 +115,28 @@ class MonitorService : Service() {
         val now = System.currentTimeMillis()
         val tryQuery = t.lastFull || now - t.lastQueryTry > 5 * 60_000L
         if (!t.lastFull && tryQuery) t.lastQueryTry = now
-        // withPing = false: skip the latency round trip, which alerts don't need.
+        // withPing = false: skip the latency round trip, which neither alerts nor history need.
         runCatching { McPing.fetch(host, port, tryQuery, withPing = false) }.onSuccess { s ->
             t.lastFull = s.fullPlayerList
             // Names are reliable only with the full list (query) or when the sample covers everyone.
             val complete = s.fullPlayerList || s.players.size >= s.online
-            val tail = "${sv.name} · ${s.online}/${s.max} online"
-            if (complete) {
-                val cur = s.players.toSet()
-                t.prev?.let { p ->
-                    (cur - p).forEach { alert(sv, "$it joined", tail) }
-                    (p - cur).forEach { alert(sv, "$it left", tail) }
+            if (sv.record && complete) Sessions.observe(this, sv.id, s.players)
+            if (sv.notify) {
+                val tail = "${sv.name} · ${s.online}/${s.max} online"
+                if (complete) {
+                    val cur = s.players.toSet()
+                    t.prev?.let { p ->
+                        (cur - p).forEach { alert(sv, "$it joined", tail) }
+                        (p - cur).forEach { alert(sv, "$it left", tail) }
+                    }
+                    t.prev = cur
+                } else {
+                    if (t.count >= 0 && s.online != t.count)
+                        alert(sv, "Player count changed", "${sv.name}: ${t.count} → ${s.online} online")
+                    t.prev = null
                 }
-                t.prev = cur
-            } else {
-                if (t.count >= 0 && s.online != t.count)
-                    alert(sv, "Player count changed", "${sv.name}: ${t.count} → ${s.online} online")
-                t.prev = null
+                t.count = s.online
             }
-            t.count = s.online
         }
     }
 
