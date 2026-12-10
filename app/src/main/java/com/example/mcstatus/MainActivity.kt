@@ -41,7 +41,7 @@ import java.util.UUID
 
 private val Black = Color(0xFF000000)
 private val White = Color(0xFFFFFFFF)
-private val PanelColor = Color(0xFF111111)
+internal val PanelColor = Color(0xFF111111)
 private val LineColor = Color(0xFF2E2E2E)
 private val Dim = Color(0xFF9A9A9A)
 
@@ -246,8 +246,15 @@ fun App() {
                 value = withContext(Dispatchers.IO) { Sessions.history(ctx, sel.id) }
             }
             var confirmClear by remember { mutableStateOf(false) }
+            var mergeBase by remember(sel.id) { mutableStateOf<MemberStats?>(null) }
+            var mergeError by remember(sel.id) { mutableStateOf<String?>(null) }
+            var splitTarget by remember(sel.id) { mutableStateOf<MemberStats?>(null) }
             val historyBlock: LazyListScope.() -> Unit = {
-                historyItems(hist, sel.record, (st as? UiState.Ok)?.s, { on -> setRecord(sel.id, on) }, { confirmClear = true })
+                historyItems(
+                    hist, sel.record, (st as? UiState.Ok)?.s, { on -> setRecord(sel.id, on) }, { confirmClear = true },
+                    onMerge = { mergeError = null; mergeBase = it },
+                    onSplit = { splitTarget = it },
+                )
             }
             when (st) {
                 is UiState.Ok -> Result(st.s, historyBlock)
@@ -257,11 +264,43 @@ fun App() {
                 }
                 null -> CircularProgressIndicator()
             }
+            mergeBase?.let { base ->
+                MergeDialog(
+                    base, hist?.members ?: emptyList(), mergeError,
+                    onSave = { members, name ->
+                        scope.launch {
+                            val err = withContext(Dispatchers.IO) { Sessions.merge(ctx, sel.id, members, name) }
+                            if (err == null) { mergeBase = null; histTick++ } else mergeError = err
+                        }
+                    },
+                    onDismiss = { mergeBase = null },
+                )
+            }
+            splitTarget?.let { m ->
+                AlertDialog(
+                    onDismissRequest = { splitTarget = null },
+                    containerColor = PanelColor, titleContentColor = White, textContentColor = White,
+                    title = { Text("Split ${m.name}?") },
+                    text = { Text("Shows ${m.usernames.joinToString(", ")} as separate members again. No sessions are deleted.") },
+                    confirmButton = {
+                        Row {
+                            TextButton(onClick = { splitTarget = null }) { Text("Cancel") }
+                            TextButton(onClick = {
+                                splitTarget = null
+                                scope.launch {
+                                    withContext(Dispatchers.IO) { Sessions.split(ctx, sel.id, m.name) }
+                                    histTick++
+                                }
+                            }) { Text("Split") }
+                        }
+                    },
+                )
+            }
             if (confirmClear) AlertDialog(
                 onDismissRequest = { confirmClear = false },
                 containerColor = PanelColor, titleContentColor = White, textContentColor = White,
                 title = { Text("Clear history?") },
-                text = { Text("Deletes every recorded session for ${sel.name}. This can't be undone.") },
+                text = { Text("Deletes every recorded session for ${sel.name}. Merged members are kept. This can't be undone.") },
                 confirmButton = {
                     Row {
                         TextButton(onClick = { confirmClear = false }) { Text("Cancel") }
@@ -292,7 +331,7 @@ fun App() {
             onDelete = if (d == null) null else ({
                 update(servers.filter { it.id != d.id })
                 statuses.remove(d.id)
-                Thread { Sessions.clear(ctx, d.id) }.start()
+                Thread { Sessions.forget(ctx, d.id) }.start()
                 syncService()
                 if (selectedId == d.id) selectedId = null
                 dialogOpen = false
