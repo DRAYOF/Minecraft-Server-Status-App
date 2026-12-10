@@ -86,7 +86,7 @@ fun MemberCard(m: MemberStats, onMerge: () -> Unit, onSplit: () -> Unit) {
         Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.End) {
             if (m.usernames.size > 1 || m.usernames.firstOrNull() != m.name)
                 TextButton(onClick = onSplit) { Text("Split") }
-            TextButton(onClick = onMerge) { Text("Merge…") }
+            TextButton(onClick = onMerge) { Text("Merge") }
         }
     }
 }
@@ -186,7 +186,7 @@ fun LazyListScope.historyItems(
             Text(
                 "Times are measured at each check, so lengths are accurate to about your check interval. " +
                     "Averages appear after $MIN_SESSIONS sessions per member. " +
-                    "Use Merge… to combine usernames that belong to the same person.",
+                    "Use Merge to combine usernames that belong to the same person.",
                 style = MaterialTheme.typography.bodySmall, color = dim,
             )
             if (recording && status != null && !status.fullPlayerList && status.online > status.players.size) {
