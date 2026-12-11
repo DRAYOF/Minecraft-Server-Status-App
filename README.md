@@ -55,9 +55,10 @@ deployed by the "Deploy playtime tracker" workflow.
 ### One-time setup (about 10 minutes)
 1. **Cloudflare account.** Sign up free at dash.cloudflare.com. Open **Workers & Pages** once so Cloudflare
    gives you a `workers.dev` address (pick a name if asked).
-2. **Account ID.** In the Cloudflare dashboard, Workers & Pages shows **Account ID** on the right. Copy it.
-3. **API token.** Cloudflare > My Profile > API Tokens > Create Token > template **Edit Cloudflare Workers** >
-   Continue > Create Token. Copy it (it is shown only once).
+2. **Account ID.** On the Workers & Pages page, find the **Account Details** box and copy **Account ID**.
+3. **API token.** Cloudflare > profile icon > My Profile > API Tokens > Create Token > **Edit Cloudflare Workers** >
+   Use template. Account Resources: pick your account. Zone Resources: All zones. Continue to summary >
+   Create Token. Copy it (it is shown only once).
 4. **Your tracker token.** Make up a long password (16+ characters, letters and numbers). The app uses it to
    read your data; keep it private.
 5. **GitHub secrets.** In this repo: Settings > Secrets and variables > Actions > New repository secret. Add:
