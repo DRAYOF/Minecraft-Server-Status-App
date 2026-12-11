@@ -6,11 +6,15 @@ on:
   push:
     branches: [main]
     paths: ["worker/**", ".github/workflows/worker.yml"]
+# Read-only access to the repo; deploying uses the Cloudflare token, not GitHub write access.
+permissions:
+  contents: read
 jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with: { persist-credentials: false }
       - name: Check secrets
         env:
           CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
