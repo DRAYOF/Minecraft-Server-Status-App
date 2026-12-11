@@ -1,6 +1,10 @@
 package com.example.mcstatus
 
 import android.content.Context
+import androidx.compose.runtime.mutableStateOf
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class AppSettings(
     val intervalSec: Int = 30,
@@ -10,6 +14,12 @@ data class AppSettings(
     val quietStart: Int = 23,
     val quietEnd: Int = 7,
     val uiRefreshSec: Int = 10,
+    // Notifications: which alert types the background watcher may send.
+    val notifyJoin: Boolean = true,
+    val notifyLeave: Boolean = true,
+    val notifyCount: Boolean = true,
+    // UI
+    val use24h: Boolean = true,
 )
 
 object SettingsStore {
@@ -20,6 +30,9 @@ object SettingsStore {
             p.getBoolean("slow_saver", true), p.getBoolean("quiet_on", false),
             p.getInt("quiet_start", 23), p.getInt("quiet_end", 7),
             p.getInt("ui_refresh", 10),
+            p.getBoolean("notify_join", true), p.getBoolean("notify_leave", true),
+            p.getBoolean("notify_count", true),
+            p.getBoolean("use_24h", true),
         )
     }
 
@@ -28,6 +41,41 @@ object SettingsStore {
             .putInt("interval_sec", s.intervalSec).putBoolean("wifi_only", s.wifiOnly)
             .putBoolean("slow_saver", s.slowOnSaver).putBoolean("quiet_on", s.quietOn)
             .putInt("quiet_start", s.quietStart).putInt("quiet_end", s.quietEnd)
-            .putInt("ui_refresh", s.uiRefreshSec).apply()
+            .putInt("ui_refresh", s.uiRefreshSec)
+            .putBoolean("notify_join", s.notifyJoin).putBoolean("notify_leave", s.notifyLeave)
+            .putBoolean("notify_count", s.notifyCount)
+            .putBoolean("use_24h", s.use24h).apply()
+        TimeFmt.use24h.value = s.use24h
+    }
+}
+
+/**
+ * Every clock time in the app goes through here, so the 12h / 24h choice applies everywhere.
+ * [use24h] is Compose state, so screens redraw as soon as the setting changes.
+ */
+object TimeFmt {
+    val use24h = mutableStateOf(true)
+
+    fun init(ctx: Context) { use24h.value = SettingsStore.load(ctx).use24h }
+
+    /** Date and time, e.g. "Fri 11 Dec, 14:05" or "Fri 11 Dec, 2:05 PM". */
+    fun dateTime(ms: Long): String =
+        SimpleDateFormat(if (use24h.value) "EEE d MMM, HH:mm" else "EEE d MMM, h:mm a", Locale.getDefault())
+            .format(Date(ms))
+
+    /** A whole hour, e.g. "14:00" or "2 PM". */
+    fun hour(h: Int): String {
+        val x = ((h % 24) + 24) % 24
+        if (use24h.value) return "%02d:00".format(x)
+        val h12 = if (x % 12 == 0) 12 else x % 12
+        return "$h12 ${if (x < 12) "AM" else "PM"}"
+    }
+
+    /** Short axis label for the hour chart, e.g. "06" or "6a". */
+    fun axis(h: Int): String {
+        if (use24h.value) return "%02d".format(h)
+        val x = h % 24
+        val h12 = if (x % 12 == 0) 12 else x % 12
+        return "$h12${if (x < 12) "a" else "p"}"
     }
 }

@@ -91,6 +91,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        TimeFmt.init(this)
         if (savedInstanceState == null) handleIntent(intent)
         setContent {
             MaterialTheme(colorScheme = BwScheme) {
@@ -470,7 +471,7 @@ fun HourStepper(label: String, hour: Int, onChange: (Int) -> Unit) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(label, Modifier.weight(1f), color = Dim)
         TextButton(onClick = { onChange((hour + 23) % 24) }) { Text("–") }
-        Text("%02d:00".format(hour))
+        Text(TimeFmt.hour(hour))
         TextButton(onClick = { onChange((hour + 1) % 24) }) { Text("+") }
     }
 }
@@ -492,6 +493,74 @@ fun SettingsScreen(onBack: () -> Unit) {
             TextButton(onClick = onBack) { Text("‹ Back") }
         }
         Text("SETTINGS", style = MaterialTheme.typography.titleMedium, letterSpacing = 3.sp)
+
+        Panel {
+            Text("Notifications", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Choose which alerts the app sends for servers with Alerts on.",
+                style = MaterialTheme.typography.bodySmall, color = Dim,
+            )
+            Spacer(Modifier.height(8.dp))
+            ToggleRow("Player joined", "When someone joins a server", cfg.notifyJoin) {
+                set(cfg.copy(notifyJoin = it))
+            }
+            ToggleRow("Player left", "When someone leaves a server", cfg.notifyLeave) {
+                set(cfg.copy(notifyLeave = it))
+            }
+            ToggleRow(
+                "Player count changed",
+                "For servers that hide player names, alert when the number online changes",
+                cfg.notifyCount,
+            ) { set(cfg.copy(notifyCount = it)) }
+            ToggleRow(
+                "Quiet hours",
+                "Silence alerts during these hours. The app keeps checking servers and recording player history.",
+                cfg.quietOn,
+            ) { set(cfg.copy(quietOn = it)) }
+            if (cfg.quietOn) {
+                HourStepper("From", cfg.quietStart) { set(cfg.copy(quietStart = it)) }
+                HourStepper("To", cfg.quietEnd) { set(cfg.copy(quietEnd = it)) }
+            }
+            if (!cfg.notifyJoin && !cfg.notifyLeave && !cfg.notifyCount) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "All alert types are off, so no alerts will be sent. Player history still records.",
+                    style = MaterialTheme.typography.bodySmall, color = Dim,
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+            Text("Persistent notification")
+            Text(
+                "Android requires a small notification while the app watches in the background. It is silent, minimized and shows no server count. You can hide it completely below; the watcher keeps running.",
+                style = MaterialTheme.typography.bodySmall, color = Dim,
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(onClick = {
+                runCatching {
+                    ctx.startActivity(
+                        Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, ctx.packageName)
+                            .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, "monitor_min")
+                    )
+                }
+            }, modifier = Modifier.fillMaxWidth(), border = BorderStroke(1.dp, LineColor)) {
+                Text("Hide persistent notification")
+            }
+        }
+
+        Panel {
+            Text("UI", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Units used across the app.",
+                style = MaterialTheme.typography.bodySmall, color = Dim,
+            )
+            Spacer(Modifier.height(12.dp))
+            Text("Time format")
+            Spacer(Modifier.height(6.dp))
+            ChoiceRow(listOf(1 to "24-hour (14:00)", 0 to "12-hour (2 PM)"), if (cfg.use24h) 1 else 0) {
+                set(cfg.copy(use24h = it == 1))
+            }
+        }
 
         Panel {
             Text("App refresh", style = MaterialTheme.typography.titleMedium)
@@ -536,13 +605,6 @@ fun SettingsScreen(onBack: () -> Unit) {
             ToggleRow("Slow down in Battery Saver", "Check 4× less often while Battery Saver is on", cfg.slowOnSaver) {
                 set(cfg.copy(slowOnSaver = it))
             }
-            ToggleRow("Quiet hours", "Pause checking and alerts during these hours", cfg.quietOn) {
-                set(cfg.copy(quietOn = it))
-            }
-            if (cfg.quietOn) {
-                HourStepper("From", cfg.quietStart) { set(cfg.copy(quietStart = it)) }
-                HourStepper("To", cfg.quietEnd) { set(cfg.copy(quietEnd = it)) }
-            }
         }
 
         Panel {
@@ -583,27 +645,6 @@ fun SettingsScreen(onBack: () -> Unit) {
                 "On Samsung, Xiaomi, OnePlus and similar phones, also set this app's battery option to Unrestricted in app settings.",
                 style = MaterialTheme.typography.bodySmall, color = Dim,
             )
-        }
-
-        Panel {
-            Text("Persistent notification", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(4.dp))
-            Text(
-                "Android requires a small notification while the app watches in the background. It is silent, minimized and shows no server count. You can hide it completely below; the watcher keeps running.",
-                style = MaterialTheme.typography.bodySmall, color = Dim,
-            )
-            Spacer(Modifier.height(12.dp))
-            OutlinedButton(onClick = {
-                runCatching {
-                    ctx.startActivity(
-                        Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
-                            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, ctx.packageName)
-                            .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, "monitor_min")
-                    )
-                }
-            }, modifier = Modifier.fillMaxWidth(), border = BorderStroke(1.dp, LineColor)) {
-                Text("Hide persistent notification")
-            }
         }
     }
 }

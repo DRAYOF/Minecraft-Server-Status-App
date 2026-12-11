@@ -85,18 +85,20 @@ class MonitorService : Service() {
 
     /** Why checking is paused right now, or null if it should run. */
     private fun pauseReason(cfg: AppSettings): String? {
-        if (cfg.quietOn) {
-            val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
-            val s = cfg.quietStart
-            val e = cfg.quietEnd
-            val quiet = if (s == e) false else if (s < e) h in s until e else (h >= s || h < e)
-            if (quiet) return "quiet hours"
-        }
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return "no connection"
         if (cfg.wifiOnly && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
             return "waiting for Wi-Fi"
         return null
+    }
+
+    /** Quiet hours only silence alerts; checking and history recording keep running. */
+    private fun isQuiet(cfg: AppSettings): Boolean {
+        if (!cfg.quietOn) return false
+        val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val s = cfg.quietStart
+        val e = cfg.quietEnd
+        return if (s == e) false else if (s < e) h in s until e else (h >= s || h < e)
     }
 
     /** One sleep for the whole interval; ends early only if settings or Battery Saver change. */
@@ -122,6 +124,10 @@ class MonitorService : Service() {
             val complete = s.fullPlayerList || s.players.size >= s.online
             if (sv.record && complete) Sessions.observe(this, sv.id, s.players)
             if (sv.notify) {
+                val cfg = SettingsStore.load(this)
+                // During quiet hours the player list is still tracked (so nothing is announced
+                // late when they end), but no alerts are sent.
+                val quiet = isQuiet(cfg)
                 val tail = "${sv.name} · ${s.online}/${s.max} online"
                 if (complete) {
                     val cur = s.players.toSet()
@@ -132,13 +138,13 @@ class MonitorService : Service() {
                             // Show the member name next to merged usernames, e.g. "Bobby (Robert) joined".
                             val alias = runCatching { Sessions.aliases(this, sv.id) }.getOrDefault(emptyMap())
                             fun label(n: String) = alias[n]?.let { "$n ($it)" } ?: n
-                            joined.forEach { alert(sv, "${label(it)} joined", tail) }
-                            left.forEach { alert(sv, "${label(it)} left", tail) }
+                            if (!quiet && cfg.notifyJoin) joined.forEach { alert(sv, "${label(it)} joined", tail) }
+                            if (!quiet && cfg.notifyLeave) left.forEach { alert(sv, "${label(it)} left", tail) }
                         }
                     }
                     t.prev = cur
                 } else {
-                    if (t.count >= 0 && s.online != t.count)
+                    if (!quiet && cfg.notifyCount && t.count >= 0 && s.online != t.count)
                         alert(sv, "Player count changed", "${sv.name}: ${t.count} → ${s.online} online")
                     t.prev = null
                 }
