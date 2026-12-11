@@ -5,6 +5,8 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import java.util.Calendar
 import java.util.TimeZone
+import org.json.JSONArray
+import org.json.JSONObject
 
 /** Per-member summary built from recorded sessions. */
 class MemberStats(
@@ -98,6 +100,61 @@ object Sessions {
                 arrayOf<Any>(serverId, p, now, now)
             )
             db.execSQL("INSERT OR REPLACE INTO meta(server_id, last_obs) VALUES(?,?)", arrayOf<Any>(serverId, now))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** All recorded history, for a backup file. */
+    @Synchronized
+    fun exportTables(ctx: Context): JSONObject {
+        val db = db(ctx)
+        val sessions = JSONArray()
+        db.rawQuery("SELECT server_id, player, start_ms, end_ms, open FROM sessions", null).use { c ->
+            while (c.moveToNext()) sessions.put(
+                JSONArray().put(c.getString(0)).put(c.getString(1)).put(c.getLong(2)).put(c.getLong(3)).put(c.getInt(4))
+            )
+        }
+        val meta = JSONArray()
+        db.rawQuery("SELECT server_id, last_obs FROM meta", null).use { c ->
+            while (c.moveToNext()) meta.put(JSONArray().put(c.getString(0)).put(c.getLong(1)))
+        }
+        val merges = JSONArray()
+        db.rawQuery("SELECT server_id, player, member FROM merges", null).use { c ->
+            while (c.moveToNext()) merges.put(JSONArray().put(c.getString(0)).put(c.getString(1)).put(c.getString(2)))
+        }
+        return JSONObject().put("sessions", sessions).put("meta", meta).put("merges", merges)
+    }
+
+    /** Replaces all recorded history with the contents of a backup file. */
+    @Synchronized
+    fun importTables(ctx: Context, o: JSONObject) {
+        val db = db(ctx)
+        db.beginTransaction()
+        try {
+            db.execSQL("DELETE FROM sessions"); db.execSQL("DELETE FROM meta"); db.execSQL("DELETE FROM merges")
+            val s = o.optJSONArray("sessions") ?: JSONArray()
+            for (i in 0 until s.length()) {
+                val r = s.getJSONArray(i)
+                db.execSQL(
+                    "INSERT INTO sessions(server_id, player, start_ms, end_ms, open) VALUES(?,?,?,?,?)",
+                    arrayOf<Any>(r.getString(0), r.getString(1), r.getLong(2), r.getLong(3), r.getInt(4))
+                )
+            }
+            val m = o.optJSONArray("meta") ?: JSONArray()
+            for (i in 0 until m.length()) {
+                val r = m.getJSONArray(i)
+                db.execSQL("INSERT OR REPLACE INTO meta(server_id, last_obs) VALUES(?,?)", arrayOf<Any>(r.getString(0), r.getLong(1)))
+            }
+            val g = o.optJSONArray("merges") ?: JSONArray()
+            for (i in 0 until g.length()) {
+                val r = g.getJSONArray(i)
+                db.execSQL(
+                    "INSERT OR REPLACE INTO merges(server_id, player, member) VALUES(?,?,?)",
+                    arrayOf<Any>(r.getString(0), r.getString(1), r.getString(2))
+                )
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()

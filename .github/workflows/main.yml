@@ -9,7 +9,21 @@ jobs:
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.9" }
+      # Use the same signing key every time so new versions install over old ones.
+      - name: Load signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error::Signing key missing. Add the KEYSTORE_BASE64 and KEYSTORE_PASSWORD repository secrets (see README, 'Updating without losing data'). Without them each build gets a random key and cannot update the installed app."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | tr -d ' \r\n' | base64 -d > "$RUNNER_TEMP/mcstatus.jks"
+          echo "MC_KEYSTORE_PATH=$RUNNER_TEMP/mcstatus.jks" >> "$GITHUB_ENV"
       - run: gradle assembleDebug
+        env:
+          MC_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
       - uses: actions/upload-artifact@v4
         with:
           name: mc-status-apk
