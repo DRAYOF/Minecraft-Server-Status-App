@@ -94,3 +94,8 @@ the Cloudflare tracker records playtime instead. Join and leave alerts pause unt
 silent notification says "Battery Saver: Cloudflare only, alerts paused". While the app is open on screen it still
 checks as usual. If the tracker isn't set up, Battery Saver falls back to checking 4x less often, as before.
 Servers the tracker can't see (hidden names, more than 6 servers) aren't recorded while Battery Saver is on.
+
+## Server offline = everyone left (v1.8.1)
+If a server doesn't answer 2 pings in a row, it is treated as turned off: every player still marked online is
+counted as having left at the last time they were seen. This applies to the phone's checks and the Cloudflare
+tracker (about 2 minutes there). One retry stops a single dropped ping from splitting a session.

@@ -153,7 +153,10 @@ class MonitorService : Service() {
         val tryQuery = t.lastFull || now - t.lastQueryTry > 5 * 60_000L
         if (!t.lastFull && tryQuery) t.lastQueryTry = now
         // withPing = false: skip the latency round trip, which neither alerts nor history need.
-        runCatching { McPing.fetch(host, port, tryQuery, withPing = false) }.onSuccess { s ->
+        val res = runCatching { McPing.fetch(host, port, tryQuery, withPing = false) }
+        // No answer twice in a row: the server is treated as off and everyone as gone.
+        if (sv.record) Sessions.pingResult(this, sv.id, res.isSuccess)
+        res.onSuccess { s ->
             t.lastFull = s.fullPlayerList
             // Names are reliable only with the full list (query) or when the sample covers everyone.
             val complete = s.fullPlayerList || s.players.size >= s.online

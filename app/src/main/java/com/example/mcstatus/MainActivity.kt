@@ -227,6 +227,7 @@ fun App() {
                     async(Dispatchers.IO) {
                         val (h, p) = parseAddress(sv.address)
                         val r = runCatching { McPing.fetch(h, p, sv.id == selectedId) }
+                        if (sv.record) Sessions.pingResult(ctx, sv.id, r.isSuccess)
                         r.getOrNull()?.let { res ->
                             if (sv.record && (res.fullPlayerList || res.players.size >= res.online))
                                 Sessions.observe(ctx, sv.id, res.players)
