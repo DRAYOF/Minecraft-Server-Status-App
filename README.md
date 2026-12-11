@@ -34,3 +34,11 @@ Keep a safe copy of the key file: if it's lost, the next version will need one m
 Builds made in Android Studio on your own computer use a different key, so they also won't install over CI builds.
 
 Settings > Backup can save servers, settings and player history to a file and restore them, as a safety net.
+
+## Deep sleep (v1.6)
+Checks and player history now keep running when the screen is off and the phone goes into deep sleep (Doze):
+- An alarm that Android allows during Doze wakes the phone for each check, a short wake lock keeps it awake only while the servers are checked, then the phone sleeps again.
+- The watcher restarts by itself after a reboot, after an app update, and if Android kills it while the phone sleeps.
+- The first time you turn on alerts or history, the app asks to run unrestricted. Settings > Background restrictions shows the status, an "Allow alarms & reminders" button (Android 12+, for on-time checks), and steps for your phone brand.
+
+What Android can't guarantee: without unrestricted battery use or the alarms permission, checks during deep sleep may be spaced 10 to 15 minutes apart. Even with both, Android limits these wake-ups to roughly one a minute, so a 10 or 30 second interval stretches while the phone sleeps. Some brands (Samsung, Xiaomi, Huawei and others) add their own app killers; follow the brand tip in Settings, and don't swipe the app away in Recents.
