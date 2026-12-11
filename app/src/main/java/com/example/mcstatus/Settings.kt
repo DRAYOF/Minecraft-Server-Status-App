@@ -18,6 +18,7 @@ data class AppSettings(
     val notifyJoin: Boolean = true,
     val notifyLeave: Boolean = true,
     val notifyCount: Boolean = true,
+    val notifyServer: Boolean = true, // server went offline / is back online
     // UI
     val use24h: Boolean = true,
 )
@@ -31,7 +32,7 @@ object SettingsStore {
             p.getInt("quiet_start", 23), p.getInt("quiet_end", 7),
             p.getInt("ui_refresh", 10),
             p.getBoolean("notify_join", true), p.getBoolean("notify_leave", true),
-            p.getBoolean("notify_count", true),
+            p.getBoolean("notify_count", true), p.getBoolean("notify_server", true),
             p.getBoolean("use_24h", true),
         )
     }
@@ -43,7 +44,7 @@ object SettingsStore {
             .putInt("quiet_start", s.quietStart).putInt("quiet_end", s.quietEnd)
             .putInt("ui_refresh", s.uiRefreshSec)
             .putBoolean("notify_join", s.notifyJoin).putBoolean("notify_leave", s.notifyLeave)
-            .putBoolean("notify_count", s.notifyCount)
+            .putBoolean("notify_count", s.notifyCount).putBoolean("notify_server", s.notifyServer)
             .putBoolean("use_24h", s.use24h).apply()
         TimeFmt.use24h.value = s.use24h
     }

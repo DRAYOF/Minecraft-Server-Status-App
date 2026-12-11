@@ -227,6 +227,7 @@ fun App() {
                     async(Dispatchers.IO) {
                         val (h, p) = parseAddress(sv.address)
                         val r = runCatching { McPing.fetch(h, p, sv.id == selectedId) }
+                        if (sv.record) Sessions.pingResult(ctx, sv.id, r.isSuccess)
                         r.getOrNull()?.let { res ->
                             if (sv.record && (res.fullPlayerList || res.players.size >= res.online))
                                 Sessions.observe(ctx, sv.id, res.players)
@@ -623,6 +624,11 @@ fun SettingsScreen(onBack: () -> Unit) {
                 cfg.notifyCount,
             ) { set(cfg.copy(notifyCount = it)) }
             ToggleRow(
+                "Server offline / back online",
+                "When a server stops answering twice in a row (shut down or restarting), and when it answers again",
+                cfg.notifyServer,
+            ) { set(cfg.copy(notifyServer = it)) }
+            ToggleRow(
                 "Quiet hours",
                 "Silence alerts during these hours. The app keeps checking servers and recording player history.",
                 cfg.quietOn,
@@ -631,7 +637,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                 HourStepper("From", cfg.quietStart) { set(cfg.copy(quietStart = it)) }
                 HourStepper("To", cfg.quietEnd) { set(cfg.copy(quietEnd = it)) }
             }
-            if (!cfg.notifyJoin && !cfg.notifyLeave && !cfg.notifyCount) {
+            if (!cfg.notifyJoin && !cfg.notifyLeave && !cfg.notifyCount && !cfg.notifyServer) {
                 Spacer(Modifier.height(4.dp))
                 Text(
                     "All alert types are off, so no alerts will be sent. Player history still records.",

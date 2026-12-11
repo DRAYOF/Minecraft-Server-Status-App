@@ -39,6 +39,9 @@ class MonitorService : Service() {
         var count = -1
         var lastFull = false
         var lastQueryTry = 0L
+        var fails = 0          // missed pings in a row
+        var everOk = false     // answered at least once since watching started (no alert at startup)
+        var down = false       // announced as offline
     }
 
     companion object {
@@ -153,7 +156,11 @@ class MonitorService : Service() {
         val tryQuery = t.lastFull || now - t.lastQueryTry > 5 * 60_000L
         if (!t.lastFull && tryQuery) t.lastQueryTry = now
         // withPing = false: skip the latency round trip, which neither alerts nor history need.
-        runCatching { McPing.fetch(host, port, tryQuery, withPing = false) }.onSuccess { s ->
+        val res = runCatching { McPing.fetch(host, port, tryQuery, withPing = false) }
+        // No answer twice in a row: the server is treated as off and everyone as gone.
+        if (sv.record) Sessions.pingResult(this, sv.id, res.isSuccess)
+        serverAlerts(sv, t, res.getOrNull())
+        res.onSuccess { s ->
             t.lastFull = s.fullPlayerList
             // Names are reliable only with the full list (query) or when the sample covers everyone.
             val complete = s.fullPlayerList || s.players.size >= s.online
@@ -186,6 +193,28 @@ class MonitorService : Service() {
                 t.count = s.online
             }
         }
+    }
+
+    /**
+     * Server offline / back online alerts. Offline after [Sessions.OFFLINE_AFTER_FAILS] missed pings
+     * in a row (the same rule that ends everyone's sessions), back online at the next answer.
+     */
+    private fun serverAlerts(sv: Server, t: Track, s: ServerStatus?) {
+        val cfg = SettingsStore.load(this)
+        val send = sv.notify && cfg.notifyServer && !isQuiet(cfg)
+        if (s == null) {
+            t.fails++
+            if (t.fails == Sessions.OFFLINE_AFTER_FAILS && t.everOk && !t.down) {
+                t.down = true
+                t.prev = null // re-baseline players when it comes back, instead of a burst of joins
+                if (send) alert(sv, "${sv.name} went offline", "Not answering. Everyone counted as left.")
+            }
+            return
+        }
+        if (t.down && send) alert(sv, "${sv.name} is back online", "${s.online}/${s.max} online")
+        t.down = false
+        t.fails = 0
+        t.everOk = true
     }
 
     private fun open() = PendingIntent.getActivity(

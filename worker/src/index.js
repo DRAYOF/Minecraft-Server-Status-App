@@ -11,7 +11,8 @@ import { DurableObject } from "cloudflare:workers";
 
 const MAX_SERVERS = 6;              // free plan allows 6 connections open at once per run
 const PING_TIMEOUT_MS = 6000;
-const OFFLINE_GAP_MS = 5 * 60_000;  // server unreachable this long: everyone counts as gone
+const OFFLINE_GAP_MS = 5 * 60_000;  // no good check this long (e.g. tracker paused): everyone counts as gone
+const OFFLINE_AFTER_FAILS = 2;      // pings failed this many times in a row: server is off, everyone left
 const PARTIAL_GAP_MS = 10 * 60_000; // partial player list: unseen this long counts as left
 const KEEP_MS = 400 * 86_400_000;   // keep a bit over a year of sessions
 const PAGE = 2000;
@@ -144,6 +145,9 @@ export class Tracker extends DurableObject {
       CREATE INDEX IF NOT EXISTS idx_open ON sessions(address, open);
       CREATE INDEX IF NOT EXISTS idx_seq ON sessions(seq, id);
     `);
+    // v2: count failed pings in a row.
+    const cols = this.sql.exec("PRAGMA table_info(servers)").toArray().map((c) => c.name);
+    if (!cols.includes("fails")) this.sql.exec("ALTER TABLE servers ADD COLUMN fails INTEGER NOT NULL DEFAULT 0");
   }
 
   list() {
@@ -193,7 +197,13 @@ export class Tracker extends DurableObject {
       // Too long without a good check (server down or tracker paused): close everything.
       if (sv.last_ok && now - sv.last_ok > OFFLINE_GAP_MS) this.closeAll(r.address, sv, seq);
       if (!r.ok) {
-        this.sql.exec("UPDATE servers SET last_try=?, error=? WHERE address=?", now, r.error.slice(0, 200), r.address);
+        // No answer: after a second miss in a row the server counts as turned off and everyone as gone.
+        // Sessions end at the last time each player was seen. One retry avoids splitting a session over
+        // a single dropped ping.
+        const fails = (sv.fails || 0) + 1;
+        if (fails === OFFLINE_AFTER_FAILS) this.closeAll(r.address, sv, seq);
+        this.sql.exec("UPDATE servers SET last_try=?, error=?, fails=?, online=0 WHERE address=?",
+          now, r.error.slice(0, 200), fails, r.address);
         continue;
       }
       const open = this.sql.exec("SELECT * FROM sessions WHERE address=? AND open=1", r.address).toArray();
@@ -214,7 +224,7 @@ export class Tracker extends DurableObject {
         this.sql.exec("INSERT INTO sessions(address, player, start_ms, end_ms, open, seq) VALUES(?,?,?,?,1,?)",
           r.address, p, now, now, seq);
       this.sql.exec(
-        "UPDATE servers SET last_try=?, last_ok=?, last_complete=?, online=?, max=?, names_hidden=?, error=NULL WHERE address=?",
+        "UPDATE servers SET last_try=?, last_ok=?, last_complete=?, online=?, max=?, names_hidden=?, error=NULL, fails=0 WHERE address=?",
         now, now, complete ? now : sv.last_complete, r.online, r.max,
         r.online > 0 && r.names.length === 0 ? 1 : 0, r.address);
     }

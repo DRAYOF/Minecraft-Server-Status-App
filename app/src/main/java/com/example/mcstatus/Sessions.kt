@@ -143,6 +143,26 @@ object Sessions {
         }
     }
 
+    /** Failed pings in a row, per server (shared by the app screen and the background watcher). */
+    private val fails = HashMap<String, Int>()
+
+    /** Pings must fail this many times in a row before a server counts as turned off. */
+    const val OFFLINE_AFTER_FAILS = 2
+
+    /**
+     * Call after every ping. When the server stops answering ([ok] false) [OFFLINE_AFTER_FAILS] times
+     * in a row, it is treated as turned off: every open session ends at the last time its player was seen.
+     * One retry avoids splitting sessions over a single dropped ping.
+     */
+    @Synchronized
+    fun pingResult(ctx: Context, serverId: String, ok: Boolean) {
+        if (ok) { fails.remove(serverId); return }
+        val n = (fails[serverId] ?: 0) + 1
+        fails[serverId] = n
+        if (n == OFFLINE_AFTER_FAILS)
+            db(ctx).execSQL("UPDATE sessions SET open=0 WHERE server_id=? AND open=1", arrayOf<Any>(serverId))
+    }
+
     /** All recorded history, for a backup file. */
     @Synchronized
     fun exportTables(ctx: Context): JSONObject {
