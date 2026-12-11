@@ -30,9 +30,9 @@ private fun fmtDur(ms: Long): String {
     }
 }
 
-private fun fmtWhen(ms: Long): String = SimpleDateFormat("EEE d MMM, HH:mm", Locale.getDefault()).format(Date(ms))
+private fun fmtWhen(ms: Long): String = TimeFmt.dateTime(ms)
 private fun fmtDay(ms: Long): String = SimpleDateFormat("d MMM yyyy", Locale.getDefault()).format(Date(ms))
-private fun fmtHour(h: Int): String = "%02d:00".format(h % 24)
+private fun fmtHour(h: Int): String = TimeFmt.hour(h)
 
 @Composable
 fun HourBars(hours: LongArray) {
@@ -52,7 +52,7 @@ fun HourBars(hours: LongArray) {
         }
     }
     Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-        for (l in listOf("00", "06", "12", "18", "24")) Text(l, fontSize = 10.sp, color = dim)
+        for (h in listOf(0, 6, 12, 18, 24)) Text(TimeFmt.axis(h), fontSize = 10.sp, color = dim)
     }
 }
 
