@@ -1,0 +1,34 @@
+name: Deploy playtime tracker
+# Deploys the Cloudflare Worker in /worker. Runs when worker files change on main, or by hand
+# (Actions > Deploy playtime tracker > Run workflow). Needs three repository secrets, see README.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["worker/**", ".github/workflows/worker.yml"]
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check secrets
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TRACKER_TOKEN: ${{ secrets.MC_TRACKER_TOKEN }}
+        run: |
+          ok=1
+          [ -n "$CF_TOKEN" ] || { echo "::error::Add the CLOUDFLARE_API_TOKEN repository secret (see README, 'Playtime tracker')."; ok=0; }
+          [ -n "$CF_ACCOUNT" ] || { echo "::error::Add the CLOUDFLARE_ACCOUNT_ID repository secret (see README, 'Playtime tracker')."; ok=0; }
+          [ ${#TRACKER_TOKEN} -ge 16 ] || { echo "::error::Add the MC_TRACKER_TOKEN repository secret, at least 16 characters (see README, 'Playtime tracker')."; ok=0; }
+          [ $ok = 1 ]
+      - uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: worker
+          wranglerVersion: "4"
+          secrets: |
+            TOKEN
+        env:
+          TOKEN: ${{ secrets.MC_TRACKER_TOKEN }}

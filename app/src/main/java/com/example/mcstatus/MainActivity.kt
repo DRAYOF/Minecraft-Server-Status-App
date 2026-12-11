@@ -243,6 +243,15 @@ fun App() {
         }
     }
 
+    // Download sessions from the cloud tracker (if set up) while the app is open.
+    LaunchedEffect(fg, selectedId) {
+        if (!fg) return@LaunchedEffect
+        while (true) {
+            if (withContext(Dispatchers.IO) { Cloud.syncIfDue(ctx, 60_000L) }) histTick++
+            delay(120_000L)
+        }
+    }
+
     val sel = servers.find { it.id == selectedId }
     BackHandler(enabled = showSettings || sel != null) {
         if (showSettings) showSettings = false else selectedId = null
@@ -351,7 +360,7 @@ fun App() {
                         TextButton(onClick = {
                             confirmClear = false
                             scope.launch {
-                                withContext(Dispatchers.IO) { Sessions.clear(ctx, sel.id) }
+                                withContext(Dispatchers.IO) { Sessions.clear(ctx, sel.id, sel.address) }
                                 histTick++
                             }
                         }) { Text("Clear") }
@@ -375,7 +384,7 @@ fun App() {
             onDelete = if (d == null) null else ({
                 update(servers.filter { it.id != d.id })
                 statuses.remove(d.id)
-                Thread { Sessions.forget(ctx, d.id) }.start()
+                Thread { Sessions.forget(ctx, d.id, d.address) }.start()
                 syncService()
                 if (selectedId == d.id) selectedId = null
                 dialogOpen = false
@@ -705,6 +714,56 @@ fun SettingsScreen(onBack: () -> Unit) {
             }
             ToggleRow("Slow down in Battery Saver", "Check 4× less often while Battery Saver is on", cfg.slowOnSaver) {
                 set(cfg.copy(slowOnSaver = it))
+            }
+        }
+
+        Panel {
+            Text("Playtime tracker (Cloudflare)", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Optional. A free Cloudflare Worker checks your servers every minute, even when this phone is off " +
+                    "or the app was closed, so playtime stays complete. Set it up with the steps in the README, " +
+                    "then paste its address and token here. It watches servers that have history turned on (up to ${Cloud.MAX_SERVERS}).",
+                style = MaterialTheme.typography.bodySmall, color = Dim,
+            )
+            Spacer(Modifier.height(12.dp))
+            var cUrl by remember { mutableStateOf(Cloud.url(ctx)) }
+            var cToken by remember { mutableStateOf(Cloud.token(ctx)) }
+            var cStatus by remember { mutableStateOf(Cloud.status(ctx)) }
+            var cBusy by remember { mutableStateOf(false) }
+            OutlinedTextField(
+                cUrl, { cUrl = it }, Modifier.fillMaxWidth(), singleLine = true,
+                label = { Text("Tracker address") },
+                placeholder = { Text("mc-status-tracker.NAME.workers.dev") },
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                cToken, { cToken = it }, Modifier.fillMaxWidth(), singleLine = true,
+                label = { Text("Token") },
+                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+            )
+            Spacer(Modifier.height(12.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        Cloud.save(ctx, cUrl, cToken)
+                        cUrl = Cloud.url(ctx)
+                        cBusy = true
+                        scope.launch {
+                            withContext(Dispatchers.IO) { runCatching { Cloud.sync(ctx) } }
+                            cStatus = Cloud.status(ctx)
+                            cBusy = false
+                        }
+                    },
+                    enabled = !cBusy && cUrl.isNotBlank() && cToken.isNotBlank(), modifier = Modifier.weight(1f),
+                ) { Text(if (cBusy) "Syncing…" else "Save & sync") }
+                if (Cloud.enabled(ctx)) OutlinedButton(
+                    onClick = { Cloud.save(ctx, "", ""); cUrl = ""; cToken = ""; cStatus = "Tracker off." },
+                    enabled = !cBusy, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, LineColor),
+                ) { Text("Turn off") }
+            }
+            if (cStatus.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Text(cStatus, style = MaterialTheme.typography.bodySmall, color = Dim)
             }
         }
 

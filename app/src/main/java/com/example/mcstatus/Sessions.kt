@@ -43,7 +43,7 @@ const val AVG_MIN_DAYS = 14
 
 class History(val since: Long?, val sessionCount: Int, val members: List<MemberStats>)
 
-internal class SessionDb(ctx: Context) : SQLiteOpenHelper(ctx, "sessions.db", null, 2) {
+internal class SessionDb(ctx: Context) : SQLiteOpenHelper(ctx, "sessions.db", null, 3) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             "CREATE TABLE sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, server_id TEXT NOT NULL, " +
@@ -53,6 +53,7 @@ internal class SessionDb(ctx: Context) : SQLiteOpenHelper(ctx, "sessions.db", nu
         db.execSQL("CREATE INDEX idx_sessions_server ON sessions(server_id, player)")
         db.execSQL("CREATE TABLE meta (server_id TEXT PRIMARY KEY, last_obs INTEGER NOT NULL)")
         createMerges(db)
+        createCloud(db)
     }
 
     /** Maps an in-game username to the member (real person) it belongs to, per server. */
@@ -61,15 +62,32 @@ internal class SessionDb(ctx: Context) : SQLiteOpenHelper(ctx, "sessions.db", nu
             "member TEXT NOT NULL, PRIMARY KEY(server_id, player))"
     )
 
+    /**
+     * Sessions downloaded from the cloud tracker, keyed by server address (not app server id), so a
+     * server added to the app later still matches. cloud_cut hides tracker time before a "Clear history".
+     */
+    private fun createCloud(db: SQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS cloud_sessions (id INTEGER PRIMARY KEY, address TEXT NOT NULL, " +
+                "player TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, open INTEGER NOT NULL)"
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_cloud_addr ON cloud_sessions(address)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS cloud_cut (address TEXT PRIMARY KEY, cut_ms INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS cloud_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) createMerges(db)
+        if (oldVersion < 3) createCloud(db)
     }
 
     override fun onOpen(db: SQLiteDatabase) {
         // Keep a year of history.
-        if (!db.isReadOnly)
-            db.execSQL("DELETE FROM sessions WHERE open = 0 AND end_ms < ?",
-                arrayOf<Any>(System.currentTimeMillis() - 365L * 86_400_000L))
+        if (!db.isReadOnly) {
+            val old = arrayOf<Any>(System.currentTimeMillis() - 365L * 86_400_000L)
+            db.execSQL("DELETE FROM sessions WHERE open = 0 AND end_ms < ?", old)
+            db.execSQL("DELETE FROM cloud_sessions WHERE open = 0 AND end_ms < ?", old)
+        }
     }
 }
 
@@ -153,6 +171,8 @@ object Sessions {
         db.beginTransaction()
         try {
             db.execSQL("DELETE FROM sessions"); db.execSQL("DELETE FROM meta"); db.execSQL("DELETE FROM merges")
+            // Tracker sessions aren't in backups; the next sync downloads them again.
+            db.execSQL("DELETE FROM cloud_sessions"); db.execSQL("DELETE FROM cloud_meta")
             val s = o.optJSONArray("sessions") ?: JSONArray()
             for (i in 0 until s.length()) {
                 val r = s.getJSONArray(i)
@@ -180,18 +200,79 @@ object Sessions {
         }
     }
 
+    /** Deletes a server's history. Tracker sessions before now are hidden too (the tracker keeps its copy). */
     @Synchronized
-    fun clear(ctx: Context, serverId: String) {
+    fun clear(ctx: Context, serverId: String, address: String?) {
         val db = db(ctx)
         db.execSQL("DELETE FROM sessions WHERE server_id=?", arrayOf<Any>(serverId))
         db.execSQL("DELETE FROM meta WHERE server_id=?", arrayOf<Any>(serverId))
+        if (address != null)
+            db.execSQL("INSERT OR REPLACE INTO cloud_cut(address, cut_ms) VALUES(?,?)",
+                arrayOf<Any>(Cloud.key(address), System.currentTimeMillis()))
     }
 
     /** Removes everything stored for a deleted server, including its merged members. */
     @Synchronized
-    fun forget(ctx: Context, serverId: String) {
-        clear(ctx, serverId)
+    fun forget(ctx: Context, serverId: String, address: String?) {
+        clear(ctx, serverId, address)
         db(ctx).execSQL("DELETE FROM merges WHERE server_id=?", arrayOf<Any>(serverId))
+    }
+
+    /** Where the next tracker download starts. Pointing the app at another tracker starts over. */
+    @Synchronized
+    fun cloudCursor(ctx: Context, url: String): String {
+        val db = db(ctx)
+        fun meta(k: String) = db.rawQuery("SELECT v FROM cloud_meta WHERE k=?", arrayOf(k)).use {
+            if (it.moveToFirst()) it.getString(0) else null
+        }
+        if (meta("url") != url) {
+            db.execSQL("DELETE FROM cloud_sessions"); db.execSQL("DELETE FROM cloud_meta")
+            db.execSQL("INSERT INTO cloud_meta(k, v) VALUES('url', ?)", arrayOf<Any>(url))
+        }
+        return meta("cursor") ?: "0.0"
+    }
+
+    /** Saves sessions downloaded from the tracker. Returns true if anything was received. */
+    @Synchronized
+    fun storeCloud(ctx: Context, url: String, rows: JSONArray, cursor: String): Boolean {
+        val db = db(ctx)
+        db.beginTransaction()
+        try {
+            for (i in 0 until rows.length()) {
+                val r = rows.getJSONObject(i)
+                db.execSQL(
+                    "INSERT OR REPLACE INTO cloud_sessions(id, address, player, start_ms, end_ms, open) VALUES(?,?,?,?,?,?)",
+                    arrayOf<Any>(r.getLong("id"), r.getString("address"), r.getString("player"),
+                        r.getLong("start"), r.getLong("end"), if (r.optBoolean("open")) 1 else 0)
+                )
+            }
+            db.execSQL("INSERT OR REPLACE INTO cloud_meta(k, v) VALUES('url', ?)", arrayOf<Any>(url))
+            db.execSQL("INSERT OR REPLACE INTO cloud_meta(k, v) VALUES('cursor', ?)", arrayOf<Any>(cursor))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return rows.length() > 0
+    }
+
+    private fun addressOf(ctx: Context, serverId: String): String? =
+        ServerStore.load(ctx).find { it.id == serverId }?.let { Cloud.key(it.address) }
+
+    /** Tracker sessions for a server as (player, [start, end, open]), minus anything before a Clear. */
+    private fun cloudRows(db: SQLiteDatabase, address: String?): List<Pair<String, LongArray>> {
+        if (address == null) return emptyList()
+        val cut = db.rawQuery("SELECT cut_ms FROM cloud_cut WHERE address=?", arrayOf(address)).use {
+            if (it.moveToFirst()) it.getLong(0) else 0L
+        }
+        val out = mutableListOf<Pair<String, LongArray>>()
+        db.rawQuery(
+            "SELECT player, start_ms, end_ms, open FROM cloud_sessions WHERE address=? AND end_ms > ?",
+            arrayOf(address, cut.toString())
+        ).use { c ->
+            while (c.moveToNext())
+                out.add(c.getString(0) to longArrayOf(maxOf(c.getLong(1), cut), c.getLong(2), c.getLong(3)))
+        }
+        return out
     }
 
     /** username -> member name, for usernames that have been merged. */
@@ -208,7 +289,7 @@ object Sessions {
     fun aliases(ctx: Context, serverId: String): Map<String, String> = merges(db(ctx), serverId)
 
     /** Member names currently in use and the usernames behind each one. */
-    private fun groups(db: SQLiteDatabase, serverId: String): Map<String, Set<String>> {
+    private fun groups(db: SQLiteDatabase, serverId: String, address: String?): Map<String, Set<String>> {
         val alias = merges(db, serverId)
         val g = HashMap<String, MutableSet<String>>()
         db.rawQuery("SELECT DISTINCT player FROM sessions WHERE server_id=?", arrayOf(serverId)).use { c ->
@@ -217,6 +298,7 @@ object Sessions {
                 g.getOrPut(alias[p] ?: p) { mutableSetOf() }.add(p)
             }
         }
+        for ((p, _) in cloudRows(db, address)) g.getOrPut(alias[p] ?: p) { mutableSetOf() }.add(p)
         for ((p, m) in alias) g.getOrPut(m) { mutableSetOf() }.add(p)
         return g
     }
@@ -231,7 +313,7 @@ object Sessions {
         val target = name.trim()
         if (target.isEmpty()) return "Enter a name for the member."
         val db = db(ctx)
-        val g = groups(db, serverId)
+        val g = groups(db, serverId, addressOf(ctx, serverId))
         // A name already used by someone outside this merge would mix two people together.
         if (target in g && target !in members) return "\"$target\" is already another member. Pick a different name."
         val usernames = members.flatMap { g[it] ?: setOf(it) }.toSet()
@@ -308,12 +390,19 @@ object Sessions {
                 rows.getOrPut(m) { mutableListOf() }.add(longArrayOf(c.getLong(1), c.getLong(2), c.getLong(3)))
             }
         }
+        // Sessions from the cloud tracker. The phone and the tracker often saw the same play time;
+        // the fold below counts it once.
+        for ((p, s) in cloudRows(db, addressOf(ctx, serverId))) {
+            val m = alias[p] ?: p
+            names.getOrPut(m) { mutableSetOf() }.add(p)
+            rows.getOrPut(m) { mutableListOf() }.add(s)
+        }
         // Merged usernames not seen yet still show on the member's card.
         for ((p, m) in alias) if (m in names) names.getValue(m).add(p)
-        // Fold overlapping sessions (one person on two accounts at once) so time is counted once.
+        // Fold overlapping sessions (phone + tracker, or one person on two accounts at once) so
+        // time is counted once.
         for (e in rows.entries) {
-            val list = e.value
-            if (names[e.key]!!.size < 2) continue
+            val list = e.value.sortedBy { it[0] }
             val out = mutableListOf<LongArray>()
             for (s in list) {
                 val cur = out.lastOrNull()

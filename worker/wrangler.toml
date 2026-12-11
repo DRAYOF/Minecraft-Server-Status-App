@@ -1,0 +1,19 @@
+# MC Status playtime tracker (Cloudflare Workers free plan).
+# Checks your Minecraft servers once a minute, even when your phone is off,
+# and keeps the play sessions so the app can sync them.
+name = "mc-status-tracker"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+workers_dev = true
+
+[triggers]
+crons = ["* * * * *"] # every minute
+
+# Session storage: one SQLite-backed Durable Object (allowed on the free plan, no database to create).
+[[durable_objects.bindings]]
+name = "TRACKER"
+class_name = "Tracker"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Tracker"]

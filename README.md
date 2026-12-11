@@ -42,3 +42,47 @@ Checks and player history now keep running when the screen is off and the phone 
 - The first time you turn on alerts or history, the app asks to run unrestricted. Settings > Background restrictions shows the status, an "Allow alarms & reminders" button (Android 12+, for on-time checks), and steps for your phone brand.
 
 What Android can't guarantee: without unrestricted battery use or the alarms permission, checks during deep sleep may be spaced 10 to 15 minutes apart. Even with both, Android limits these wake-ups to roughly one a minute, so a 10 or 30 second interval stretches while the phone sleeps. Some brands (Samsung, Xiaomi, Huawei and others) add their own app killers; follow the brand tip in Settings, and don't swipe the app away in Recents.
+
+## Playtime tracker on Cloudflare (v1.7, optional)
+The phone can only record playtime while the app is running. If Android or you force-stop it, those hours are lost.
+The tracker fixes that: a small program on Cloudflare's free plan checks your servers every minute, all day,
+and the app downloads its sessions when you open it. Time that both the phone and the tracker saw is counted once,
+and merged usernames still work.
+
+What it is: `worker/` in this repo (a Cloudflare Worker with a once-a-minute timer and built-in SQLite storage),
+deployed by the "Deploy playtime tracker" workflow.
+
+### One-time setup (about 10 minutes)
+1. **Cloudflare account.** Sign up free at dash.cloudflare.com. Open **Workers & Pages** once so Cloudflare
+   gives you a `workers.dev` address (pick a name if asked).
+2. **Account ID.** On the Workers & Pages page, find the **Account Details** box and copy **Account ID**.
+3. **API token.** Cloudflare > profile icon > My Profile > API Tokens > Create Token > **Edit Cloudflare Workers** >
+   Use template. Account Resources: pick your account. Zone Resources: All zones. Continue to summary >
+   Create Token. Copy it (it is shown only once).
+4. **Your tracker token.** Make up a long password (16+ characters, letters and numbers). The app uses it to
+   read your data; keep it private.
+5. **GitHub secrets.** In this repo: Settings > Secrets and variables > Actions > New repository secret. Add:
+   - `CLOUDFLARE_API_TOKEN`: the API token from step 3
+   - `CLOUDFLARE_ACCOUNT_ID`: the account ID from step 2
+   - `MC_TRACKER_TOKEN`: your tracker token from step 4
+6. **Deploy.** Actions > **Deploy playtime tracker** > Run workflow. When it turns green, open the run log and
+   find the address ending in `workers.dev` (for example `https://mc-status-tracker.yourname.workers.dev`).
+   Opening it in a browser shows "MC Status tracker is running."
+7. **Connect the app.** App > Settings > Playtime tracker: paste the address and your tracker token, tap
+   **Save & sync**. The tracker now watches every server that has history turned on (up to 6).
+
+It re-deploys by itself when files in `worker/` change on main. Turning it off in the app stops syncing only;
+to stop the tracker itself, delete the `mc-status-tracker` Worker in the Cloudflare dashboard.
+
+### Free plan limits (checked December 2026)
+- Workers free plan: 100,000 requests a day, 5 timers (cron triggers) per account, 10 ms CPU per run. The tracker uses 1 timer and about 1,500 runs a day.
+- SQLite Durable Objects on the free plan: 100,000 rows written and 5 million rows read a day, 5 GB stored.
+  The tracker writes about 1,440 rows a day per server plus one per join or leave, so it stays far below.
+
+### What it can't do
+- It sees the same player list the app sees without "query": the server's sample of up to about 12 names.
+  If more people are online than the sample shows, it keeps a player's session open for up to 10 minutes between
+  sightings. If a server hides names completely, it can't record playtime (the app shows a note after syncing).
+- Cloudflare blocks connections to servers that sit behind Cloudflare itself, and to port 25.
+- The app still uses its own checks for alerts; the tracker is for playtime history only.
+- Backups now include the tracker address and token, so keep backup files private.

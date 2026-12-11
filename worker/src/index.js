@@ -1,0 +1,300 @@
+// MC Status playtime tracker.
+// A Cloudflare Worker that checks each Minecraft server once a minute (cron), records who plays
+// and for how long in a SQLite Durable Object, and lets the Android app download those sessions.
+//
+// Endpoints (all /api/ calls need the header "Authorization: Bearer <TOKEN>"):
+//   GET  /                  -> plain "running" text, no data
+//   PUT  /api/servers       -> body {"servers":["host:port", ...]}: which servers to watch (max 6)
+//   GET  /api/sessions      -> sessions changed since ?cursor=..., plus every session still open
+import { connect } from "cloudflare:sockets";
+import { DurableObject } from "cloudflare:workers";
+
+const MAX_SERVERS = 6;              // free plan allows 6 connections open at once per run
+const PING_TIMEOUT_MS = 6000;
+const OFFLINE_GAP_MS = 5 * 60_000;  // server unreachable this long: everyone counts as gone
+const PARTIAL_GAP_MS = 10 * 60_000; // partial player list: unseen this long counts as left
+const KEEP_MS = 400 * 86_400_000;   // keep a bit over a year of sessions
+const PAGE = 2000;
+
+// ---------- address helpers (same rules as the app's parseAddress) ----------
+
+export function normalizeAddress(raw) {
+  let t = String(raw || "").trim();
+  if (t.startsWith("minecraft://")) t = t.slice("minecraft://".length);
+  let host = t, port = 25565;
+  const i = t.lastIndexOf(":");
+  if (i > 0 && i < t.length - 1 && /^\d+$/.test(t.slice(i + 1))) {
+    host = t.slice(0, i);
+    port = Number(t.slice(i + 1));
+  }
+  host = host.toLowerCase();
+  if (!/^[a-z0-9.-]{1,253}$/.test(host) || port < 1 || port > 65535 || port === 25) return null;
+  return `${host}:${port}`;
+}
+
+function splitAddress(a) {
+  const i = a.lastIndexOf(":");
+  return [a.slice(0, i), Number(a.slice(i + 1))];
+}
+
+// ---------- Minecraft Server List Ping over TCP ----------
+
+function varint(n) {
+  const out = [];
+  n >>>= 0;
+  for (;;) {
+    if ((n & ~0x7f) === 0) { out.push(n); return out; }
+    out.push((n & 0x7f) | 0x80);
+    n >>>= 7;
+  }
+}
+
+/** Reads a VarInt at pos. Returns [value, nextPos], or null if more bytes are needed. */
+function readVarint(buf, pos) {
+  let n = 0, shift = 0;
+  for (let p = pos; p < buf.length; p++) {
+    const b = buf[p];
+    n |= (b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return [n >>> 0, p + 1];
+    shift += 7;
+    if (shift > 35) throw new Error("bad VarInt");
+  }
+  return null;
+}
+
+const frame = (body) => [...varint(body.length), ...body];
+
+/** Names in the status sample that look like real players (servers often put text or ads there). */
+export function realNames(sample) {
+  if (!Array.isArray(sample)) return [];
+  const out = new Set();
+  for (const p of sample) {
+    const name = p && typeof p.name === "string" ? p.name : "";
+    const id = p && typeof p.id === "string" ? p.id : "";
+    if (!name || name.length > 32 || /[\s§]/.test(name)) continue;
+    if (/^0{8}-0{4}-0{4}-0{4}-0{12}$/.test(id)) continue; // fake entry
+    if (name.toLowerCase() === "anonymous player") continue; // hidden by the player's settings
+    out.add(name);
+  }
+  return [...out];
+}
+
+/** Parses one status response. Returns {online, max, names, sampleShown} or null if incomplete. */
+export function parseStatus(buf) {
+  const a = readVarint(buf, 0); if (!a) return null;
+  const [len, p1] = a;
+  if (buf.length < p1 + len) return null;
+  const b = readVarint(buf, p1); if (!b) return null;
+  const c = readVarint(buf, b[1]); if (!c) return null;
+  const [slen, p3] = c;
+  const j = JSON.parse(new TextDecoder().decode(buf.subarray(p3, p3 + slen)));
+  const players = j.players || {};
+  return {
+    online: Number(players.online) || 0,
+    max: Number(players.max) || 0,
+    names: realNames(players.sample),
+    sampleShown: Array.isArray(players.sample),
+  };
+}
+
+async function ping(address) {
+  const [host, port] = splitAddress(address);
+  const socket = connect({ hostname: host, port });
+  let timer;
+  const work = (async () => {
+    const w = socket.writable.getWriter();
+    const hb = [...new TextEncoder().encode(host)];
+    const hs = [0x00, ...varint(-1), ...varint(hb.length), ...hb, (port >> 8) & 0xff, port & 0xff, 1];
+    await w.write(new Uint8Array([...frame(hs), ...frame([0x00])]));
+    const r = socket.readable.getReader();
+    let buf = new Uint8Array(0);
+    for (;;) {
+      const { value, done } = await r.read();
+      if (done) throw new Error("server closed the connection");
+      const next = new Uint8Array(buf.length + value.length);
+      next.set(buf); next.set(value, buf.length);
+      buf = next;
+      if (buf.length > 1_048_576) throw new Error("response too large");
+      const s = parseStatus(buf);
+      if (s) return s;
+    }
+  })();
+  const timeout = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error("timed out")), PING_TIMEOUT_MS); });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer);
+    socket.close().catch(() => {});
+  }
+}
+
+// ---------- storage ----------
+
+export class Tracker extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS servers (
+        address TEXT PRIMARY KEY, last_try INTEGER, last_ok INTEGER, last_complete INTEGER,
+        online INTEGER, max INTEGER, names_hidden INTEGER DEFAULT 0, error TEXT);
+      CREATE TABLE IF NOT EXISTS sessions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, address TEXT NOT NULL, player TEXT NOT NULL,
+        start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, open INTEGER NOT NULL, seq INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_open ON sessions(address, open);
+      CREATE INDEX IF NOT EXISTS idx_seq ON sessions(seq, id);
+    `);
+  }
+
+  list() {
+    return this.sql.exec("SELECT address FROM servers ORDER BY address").toArray().map((r) => r.address);
+  }
+
+  setServers(addresses) {
+    const want = new Set(addresses);
+    const seq = this.nextSeq();
+    for (const a of this.list()) {
+      if (want.has(a)) continue;
+      this.closeAll(a, this.server(a), seq);
+      this.sql.exec("DELETE FROM servers WHERE address=?", a);
+    }
+    for (const a of want) this.sql.exec("INSERT OR IGNORE INTO servers(address) VALUES(?)", a);
+    return this.list();
+  }
+
+  server(a) {
+    return this.sql.exec("SELECT * FROM servers WHERE address=?", a).toArray()[0] || null;
+  }
+
+  nextSeq() {
+    const r = this.sql.exec("SELECT MAX(seq) AS m FROM sessions").one();
+    return (r.m || 0) + 1;
+  }
+
+  /**
+   * End time of an open session. With a complete player list nothing is written while a player
+   * stays online; they were last seen at the server's last complete check.
+   */
+  static effEnd(row, sv) {
+    return Math.max(row.end_ms, sv && sv.last_complete && sv.last_complete >= row.start_ms ? sv.last_complete : 0);
+  }
+
+  closeAll(a, sv, seq) {
+    for (const row of this.sql.exec("SELECT * FROM sessions WHERE address=? AND open=1", a).toArray())
+      this.sql.exec("UPDATE sessions SET open=0, end_ms=?, seq=? WHERE id=?", Tracker.effEnd(row, sv), seq, row.id);
+  }
+
+  /** Called by the cron once a minute with one result per server. */
+  record(results, now) {
+    const seq = this.nextSeq();
+    for (const r of results) {
+      const sv = this.server(r.address);
+      if (!sv) continue; // removed meanwhile
+      // Too long without a good check (server down or tracker paused): close everything.
+      if (sv.last_ok && now - sv.last_ok > OFFLINE_GAP_MS) this.closeAll(r.address, sv, seq);
+      if (!r.ok) {
+        this.sql.exec("UPDATE servers SET last_try=?, error=? WHERE address=?", now, r.error.slice(0, 200), r.address);
+        continue;
+      }
+      const open = this.sql.exec("SELECT * FROM sessions WHERE address=? AND open=1", r.address).toArray();
+      const seen = new Set(r.names);
+      // Same rule as the app: the list is trusted only when it covers everyone online.
+      const complete = r.names.length >= r.online;
+      for (const row of open) {
+        if (seen.has(row.player)) {
+          seen.delete(row.player);
+          if (!complete) this.sql.exec("UPDATE sessions SET end_ms=? WHERE id=?", now, row.id);
+        } else {
+          const end = Tracker.effEnd(row, sv);
+          if (complete || now - end > PARTIAL_GAP_MS)
+            this.sql.exec("UPDATE sessions SET open=0, end_ms=?, seq=? WHERE id=?", end, seq, row.id);
+        }
+      }
+      for (const p of seen)
+        this.sql.exec("INSERT INTO sessions(address, player, start_ms, end_ms, open, seq) VALUES(?,?,?,?,1,?)",
+          r.address, p, now, now, seq);
+      this.sql.exec(
+        "UPDATE servers SET last_try=?, last_ok=?, last_complete=?, online=?, max=?, names_hidden=?, error=NULL WHERE address=?",
+        now, now, complete ? now : sv.last_complete, r.online, r.max,
+        r.online > 0 && r.names.length === 0 ? 1 : 0, r.address);
+    }
+    // Once a day, drop sessions older than the retention window.
+    const d = new Date(now);
+    if (d.getUTCHours() === 3 && d.getUTCMinutes() === 0)
+      this.sql.exec("DELETE FROM sessions WHERE open=0 AND end_ms < ?", now - KEEP_MS);
+  }
+
+  /** Sessions changed after the cursor ("seq.id"), plus all open ones with their current end time. */
+  sessions(cursor) {
+    const [cs, ci] = String(cursor || "0.0").split(".").map((x) => Number(x) || 0);
+    const servers = new Map(this.sql.exec("SELECT * FROM servers").toArray().map((s) => [s.address, s]));
+    const rows = this.sql.exec(
+      "SELECT * FROM sessions WHERE seq > ? OR (seq = ? AND id > ?) ORDER BY seq, id LIMIT ?", cs, cs, ci, PAGE,
+    ).toArray();
+    const open = this.sql.exec("SELECT * FROM sessions WHERE open=1").toArray();
+    const out = new Map();
+    for (const r of [...rows, ...open]) out.set(r.id, r);
+    const last = rows[rows.length - 1];
+    return {
+      now: Date.now(),
+      cursor: last ? `${last.seq}.${last.id}` : `${cs}.${ci}`,
+      more: rows.length === PAGE,
+      servers: [...servers.values()].map((s) => ({
+        address: s.address, lastCheck: s.last_try, lastOk: s.last_ok, online: s.online, max: s.max,
+        namesHidden: !!s.names_hidden, error: s.error,
+      })),
+      sessions: [...out.values()].map((r) => ({
+        id: r.id, address: r.address, player: r.player, start: r.start_ms,
+        end: r.open ? Tracker.effEnd(r, servers.get(r.address)) : r.end_ms, open: !!r.open,
+      })),
+    };
+  }
+}
+
+// ---------- worker entry points ----------
+
+const stub = (env) => env.TRACKER.get(env.TRACKER.idFromName("main"));
+
+const json = (o, status = 200) =>
+  new Response(JSON.stringify(o), { status, headers: { "content-type": "application/json" } });
+
+async function authorized(req, env) {
+  const got = (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+  const enc = new TextEncoder();
+  const a = enc.encode(got), b = enc.encode(env.TOKEN);
+  return a.byteLength === b.byteLength && crypto.subtle.timingSafeEqual(a, b);
+}
+
+export default {
+  async fetch(req, env) {
+    const url = new URL(req.url);
+    if (url.pathname === "/") return new Response("MC Status tracker is running.\n");
+    if (!url.pathname.startsWith("/api/")) return new Response("Not found\n", { status: 404 });
+    if (!env.TOKEN || env.TOKEN.length < 16) return json({ error: "TOKEN secret is not set (use 16+ characters)." }, 503);
+    if (!(await authorized(req, env))) return json({ error: "Wrong token." }, 401);
+
+    if (url.pathname === "/api/servers" && req.method === "PUT") {
+      const body = await req.json().catch(() => null);
+      const list = Array.isArray(body && body.servers) ? body.servers : null;
+      if (!list) return json({ error: "Send {\"servers\": [\"host:port\", ...]}" }, 400);
+      const addrs = [...new Set(list.map(normalizeAddress).filter(Boolean))];
+      if (addrs.length > MAX_SERVERS) return json({ error: `At most ${MAX_SERVERS} servers.` }, 400);
+      return json({ servers: await stub(env).setServers(addrs) });
+    }
+    if (url.pathname === "/api/sessions" && req.method === "GET")
+      return json(await stub(env).sessions(url.searchParams.get("cursor")));
+    return json({ error: "Not found" }, 404);
+  },
+
+  async scheduled(event, env) {
+    const s = stub(env);
+    const list = await s.list();
+    if (!list.length) return;
+    const results = await Promise.all(list.map((address) =>
+      ping(address).then(
+        (r) => ({ address, ok: true, ...r }),
+        (e) => ({ address, ok: false, error: String((e && e.message) || e) }),
+      )));
+    await s.record(results, event.scheduledTime || Date.now());
+  },
+};
