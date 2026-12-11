@@ -41,10 +41,18 @@ class MonitorService : Service() {
         var lastQueryTry = 0L
     }
 
+    companion object {
+        @Volatile private var running: MonitorService? = null
+
+        /** Ask the running watcher to check now. Returns false if it isn't running. */
+        fun poke(): Boolean = running?.wake?.trySend(Unit)?.isSuccess ?: false
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        running = this
         getSharedPreferences("mc", 0).registerOnSharedPreferenceChangeListener(prefsListener)
         ContextCompat.registerReceiver(
             this, powerReceiver, IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED),
@@ -67,8 +75,10 @@ class MonitorService : Service() {
     private suspend fun monitor() {
         val tracks = ConcurrentHashMap<String, Track>()
         while (currentCoroutineContext().isActive) {
+            // Keep the CPU on for this round only, so checks finish even if the screen is off.
+            Keepalive.hold(this)
             val active = ServerStore.load(this).filter { it.notify || it.record }
-            if (active.isEmpty()) { stopSelf(); return }
+            if (active.isEmpty()) { Keepalive.cancel(this); Keepalive.release(); stopSelf(); return }
             val paused = pauseReason(SettingsStore.load(this)) != null
             if (!paused) {
                 tracks.keys.retainAll(active.map { it.id }.toSet())
@@ -101,13 +111,19 @@ class MonitorService : Service() {
         return if (s == e) false else if (s < e) h in s until e else (h >= s || h < e)
     }
 
-    /** One sleep for the whole interval; ends early only if settings or Battery Saver change. */
+    /**
+     * One sleep for the whole interval; ends early if settings or Battery Saver change, or when
+     * the Doze-safe alarm fires. The coroutine timer stops while the CPU sleeps, so the alarm is
+     * what actually wakes the phone in deep sleep; the timer covers the screen-on case.
+     */
     private suspend fun sleepInterval(capMs: Long) {
         wake.tryReceive() // drop stale signals
         val cfg = SettingsStore.load(this)
         val saver = (getSystemService(Context.POWER_SERVICE) as PowerManager).isPowerSaveMode
         val factor = if (cfg.slowOnSaver && saver) 4 else 1
         val target = minOf(cfg.intervalSec * 1000L * factor, capMs)
+        Keepalive.schedule(this, target)
+        Keepalive.release() // let the phone sleep until the next round
         withTimeoutOrNull(target) { wake.receive() }
     }
 
@@ -198,6 +214,10 @@ class MonitorService : Service() {
     }
 
     override fun onDestroy() {
+        if (running === this) running = null
+        // If alerts are still on, the next alarm stays set and restarts the watcher.
+        if (!Keepalive.anyActive(this)) Keepalive.cancel(this)
+        Keepalive.release()
         runCatching { getSharedPreferences("mc", 0).unregisterOnSharedPreferenceChangeListener(prefsListener) }
         runCatching { unregisterReceiver(powerReceiver) }
         scope.cancel()

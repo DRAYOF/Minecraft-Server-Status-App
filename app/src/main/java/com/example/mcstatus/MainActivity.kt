@@ -147,14 +147,56 @@ fun App() {
         if (servers.any { it.notify || it.record }) ContextCompat.startForegroundService(ctx, svc) else ctx.stopService(svc)
     }
 
+    // Ask once, the first time watching starts, to let the watcher run in deep sleep.
+    var askBattery by remember { mutableStateOf(false) }
+    fun maybeAskBattery(on: Boolean) {
+        if (!on) return
+        val prefs = ctx.getSharedPreferences("mc", 0)
+        if (prefs.getBoolean("asked_battery", false)) return
+        val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (pm.isIgnoringBatteryOptimizations(ctx.packageName)) return
+        prefs.edit().putBoolean("asked_battery", true).apply()
+        askBattery = true
+    }
+
     fun setNotify(id: String, on: Boolean) {
         update(servers.map { if (it.id == id) it.copy(notify = on) else it })
         syncService()
+        maybeAskBattery(on)
     }
 
     fun setRecord(id: String, on: Boolean) {
         update(servers.map { if (it.id == id) it.copy(record = on) else it })
         syncService()
+        maybeAskBattery(on)
+    }
+
+    if (askBattery) {
+        AlertDialog(
+            onDismissRequest = { askBattery = false },
+            containerColor = PanelColor, titleContentColor = White, textContentColor = White,
+            title = { Text("Keep watching while the phone sleeps?") },
+            text = {
+                Text(
+                    "Android pauses apps to save battery when the screen is off. Allow MC Status to run " +
+                        "unrestricted so alerts and player history keep working. You can change this later in Settings."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    askBattery = false
+                    runCatching {
+                        ctx.startActivity(
+                            Intent(
+                                android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                Uri.parse("package:${ctx.packageName}"),
+                            )
+                        )
+                    }
+                }) { Text("Allow") }
+            },
+            dismissButton = { TextButton(onClick = { askBattery = false }) { Text("Not now") } },
+        )
     }
 
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -485,8 +527,11 @@ fun SettingsScreen(onBack: () -> Unit) {
     fun ignoring() = (ctx.getSystemService(Context.POWER_SERVICE) as PowerManager)
         .isIgnoringBatteryOptimizations(ctx.packageName)
     var unrestricted by remember { mutableStateOf(ignoring()) }
+    var exact by remember { mutableStateOf(Keepalive.canExact(ctx)) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         unrestricted = ignoring()
+        exact = Keepalive.canExact(ctx)
+        Keepalive.startIfNeeded(ctx) // re-plan the next wake-up with the new permission
     }
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
@@ -691,7 +736,7 @@ fun SettingsScreen(onBack: () -> Unit) {
             Spacer(Modifier.height(4.dp))
             Text(
                 if (unrestricted) "Unrestricted: Android won't pause the watcher to save battery."
-                else "Android may pause the watcher to save battery, which can delay or stop alerts.",
+                else "Android may pause the watcher to save battery, which can delay or stop alerts while the phone sleeps.",
                 style = MaterialTheme.typography.bodySmall, color = Dim,
             )
             Spacer(Modifier.height(12.dp))
@@ -709,6 +754,28 @@ fun SettingsScreen(onBack: () -> Unit) {
                 }, modifier = Modifier.fillMaxWidth()) { Text("Allow unrestricted use") }
                 Spacer(Modifier.height(8.dp))
             }
+            if (Build.VERSION.SDK_INT >= 31) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    if (exact) "On-time checks: allowed. The phone wakes for each check during deep sleep."
+                    else "On-time checks: off. During deep sleep, checks may be spaced 10 to 15 minutes apart.",
+                    style = MaterialTheme.typography.bodySmall, color = Dim,
+                )
+                if (!exact) {
+                    Spacer(Modifier.height(8.dp))
+                    Button(onClick = {
+                        runCatching {
+                            launcher.launch(
+                                Intent(
+                                    android.provider.Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                                    Uri.parse("package:${ctx.packageName}"),
+                                )
+                            )
+                        }
+                    }, modifier = Modifier.fillMaxWidth()) { Text("Allow alarms & reminders") }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
             OutlinedButton(onClick = {
                 runCatching {
                     ctx.startActivity(
@@ -721,7 +788,13 @@ fun SettingsScreen(onBack: () -> Unit) {
             }, modifier = Modifier.fillMaxWidth(), border = BorderStroke(1.dp, LineColor)) { Text("Open app settings") }
             Spacer(Modifier.height(8.dp))
             Text(
-                "On Samsung, Xiaomi, OnePlus and similar phones, also set this app's battery option to Unrestricted in app settings.",
+                oemBatteryTip()
+                    ?: "On Samsung, Xiaomi, OnePlus and similar phones, also set this app's battery option to Unrestricted in app settings.",
+                style = MaterialTheme.typography.bodySmall, color = Dim,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Don't swipe MC Status away in Recents. More phone-specific steps: dontkillmyapp.com",
                 style = MaterialTheme.typography.bodySmall, color = Dim,
             )
         }

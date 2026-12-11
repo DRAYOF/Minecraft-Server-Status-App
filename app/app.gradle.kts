@@ -12,8 +12,8 @@ android {
         targetSdk = 34
         // Raise versionCode for every new version: Android only installs an update over the
         // old app when the number is the same or higher.
-        versionCode = 6
-        versionName = "1.5"
+        versionCode = 7
+        versionName = "1.6"
     }
     // Every build must be signed with the SAME key, or Android refuses to install it over the
     // old version (you'd have to uninstall and lose data). The "Build APK" workflow supplies the
