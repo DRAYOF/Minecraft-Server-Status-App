@@ -83,9 +83,22 @@ object Cloud {
             setStatus(ctx, (listOf("Synced $time. Watching ${watch.size} server(s).") + notes).joinToString("\n"))
             return changed
         } catch (e: Exception) {
-            setStatus(ctx, "Sync failed: ${e.message ?: e.javaClass.simpleName}")
+            setStatus(ctx, "Sync failed: " + explain(e))
             throw e
         }
+    }
+
+    /** Plain-English reason with what to do about it. */
+    private fun explain(e: Exception): String = when (e) {
+        is java.net.UnknownHostException ->
+            "Can't find that address. Check the tracker address (it ends in workers.dev) and that the phone is online."
+        is java.net.SocketTimeoutException -> "The tracker didn't answer in time. Check your internet and try again."
+        is java.net.MalformedURLException -> "The tracker address isn't valid. It should look like mc-status-tracker.NAME.workers.dev"
+        is javax.net.ssl.SSLException, is java.net.ConnectException ->
+            "Couldn't connect to the tracker. Check the address and your internet, then try again."
+        is org.json.JSONException ->
+            "That address answered, but it isn't the tracker. Check the tracker address (it ends in workers.dev)."
+        else -> e.message ?: e.javaClass.simpleName
     }
 
     private fun call(method: String, url: String, token: String, body: String?): String {
@@ -106,7 +119,16 @@ object Cloud {
                 ?.bufferedReader()?.use { it.readText() } ?: ""
             if (code !in 200..299) {
                 val msg = runCatching { JSONObject(text).optString("error") }.getOrNull()?.ifBlank { null }
-                throw IllegalStateException(msg ?: "HTTP $code")
+                throw IllegalStateException(
+                    when {
+                        code == 401 -> "Wrong password. The Token here must exactly match the MC_TRACKER_TOKEN secret on GitHub. " +
+                            "If you changed that secret, run \"Deploy playtime tracker\" in GitHub Actions again first."
+                        code == 404 && msg == null -> "Nothing found at that address. Check the tracker address (it ends in workers.dev)."
+                        code == 503 && msg != null -> "$msg Then run \"Deploy playtime tracker\" in GitHub Actions again."
+                        msg != null -> msg
+                        else -> "The tracker answered with error $code. Check the address and try again."
+                    }
+                )
             }
             return text
         } finally {
