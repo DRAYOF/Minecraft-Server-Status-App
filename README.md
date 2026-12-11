@@ -86,3 +86,11 @@ to stop the tracker itself, delete the `mc-status-tracker` Worker in the Cloudfl
 - Cloudflare blocks connections to servers that sit behind Cloudflare itself, and to port 25.
 - The app still uses its own checks for alerts; the tracker is for playtime history only.
 - Backups now include the tracker address and token, so keep backup files private.
+
+## Cloud only in Battery Saver (v1.8)
+Settings > Save battery > **Cloud only in Battery Saver** (on by default) replaces "Slow down in Battery Saver".
+While Battery Saver is on and the Playtime tracker is set up, the phone stops checking servers in the background and
+the Cloudflare tracker records playtime instead. Join and leave alerts pause until Battery Saver turns off; the
+silent notification says "Battery Saver: Cloudflare only, alerts paused". While the app is open on screen it still
+checks as usual. If the tracker isn't set up, Battery Saver falls back to checking 4x less often, as before.
+Servers the tracker can't see (hidden names, more than 6 servers) aren't recorded while Battery Saver is on.
