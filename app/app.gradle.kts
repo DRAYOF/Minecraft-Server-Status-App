@@ -10,8 +10,25 @@ android {
         applicationId = "com.example.mcstatus"
         minSdk = 24
         targetSdk = 34
-        versionCode = 4
-        versionName = "1.3"
+        // Raise versionCode for every new version: Android only installs an update over the
+        // old app when the number is the same or higher.
+        versionCode = 5
+        versionName = "1.4"
+    }
+    // Every build must be signed with the SAME key, or Android refuses to install it over the
+    // old version (you'd have to uninstall and lose data). The "Build APK" workflow supplies the
+    // key from the KEYSTORE_BASE64 / KEYSTORE_PASSWORD repository secrets. See README.
+    signingConfigs {
+        getByName("debug") {
+            val ks = System.getenv("MC_KEYSTORE_PATH")
+            if (!ks.isNullOrBlank()) {
+                storeFile = file(ks)
+                storeType = "pkcs12"
+                storePassword = System.getenv("MC_KEYSTORE_PASSWORD")
+                keyAlias = "mcstatus"
+                keyPassword = System.getenv("MC_KEYSTORE_PASSWORD")
+            }
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

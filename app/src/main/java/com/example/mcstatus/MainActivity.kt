@@ -1,6 +1,7 @@
 package com.example.mcstatus
 
 import android.Manifest
+import android.app.Activity
 import android.widget.Toast
 import android.content.Context
 import android.net.Uri
@@ -487,6 +488,61 @@ fun SettingsScreen(onBack: () -> Unit) {
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         unrestricted = ignoring()
     }
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    fun toast(msg: String) = Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
+    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        busy = true
+        scope.launch {
+            val r = withContext(Dispatchers.IO) {
+                runCatching {
+                    val text = Backup.export(ctx)
+                    ctx.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(text.toByteArray()) }
+                }
+            }
+            busy = false
+            toast(r.fold({ "Backup saved" }, { "Backup failed: ${it.message}" }))
+        }
+    }
+    var pendingImport by remember { mutableStateOf<Uri?>(null) }
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) pendingImport = uri
+    }
+    pendingImport?.let { uri ->
+        AlertDialog(
+            onDismissRequest = { pendingImport = null },
+            containerColor = PanelColor, titleContentColor = White, textContentColor = White,
+            title = { Text("Restore backup?") },
+            text = { Text("This replaces your current servers, settings and player history with the backup.") },
+            confirmButton = {
+                Row {
+                    TextButton(onClick = { pendingImport = null }) { Text("Cancel") }
+                    TextButton(onClick = {
+                        pendingImport = null
+                        busy = true
+                        scope.launch {
+                            val r = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    val text = ctx.contentResolver.openInputStream(uri)!!.use { it.readBytes().decodeToString() }
+                                    Backup.import(ctx, text)
+                                }
+                            }
+                            busy = false
+                            r.onSuccess {
+                                toast("Backup restored")
+                                val svc = Intent(ctx, MonitorService::class.java)
+                                if (ServerStore.load(ctx).any { it.notify || it.record })
+                                    ContextCompat.startForegroundService(ctx, svc)
+                                else ctx.stopService(svc)
+                                (ctx as? Activity)?.recreate() // reload every screen from the restored data
+                            }.onFailure { toast("Restore failed: ${it.message}") }
+                        }
+                    }) { Text("Restore") }
+                }
+            },
+        )
+    }
 
     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -604,6 +660,29 @@ fun SettingsScreen(onBack: () -> Unit) {
             }
             ToggleRow("Slow down in Battery Saver", "Check 4× less often while Battery Saver is on", cfg.slowOnSaver) {
                 set(cfg.copy(slowOnSaver = it))
+            }
+        }
+
+        Panel {
+            Text("Backup", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Save your servers, settings and player history to a file, or restore them. " +
+                    "Updates keep your data on their own; this is a safety net in case you ever need to reinstall.",
+                style = MaterialTheme.typography.bodySmall, color = Dim,
+            )
+            Spacer(Modifier.height(12.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        val day = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+                        exportLauncher.launch("mc-status-backup-$day.json")
+                    },
+                    enabled = !busy, modifier = Modifier.weight(1f),
+                ) { Text("Save backup") }
+                OutlinedButton(
+                    onClick = { importLauncher.launch(arrayOf("application/json", "application/octet-stream", "text/plain")) },
+                    enabled = !busy, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, LineColor),
+                ) { Text("Restore") }
             }
         }
 
