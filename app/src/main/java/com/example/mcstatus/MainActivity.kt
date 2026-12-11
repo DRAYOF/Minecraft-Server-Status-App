@@ -712,9 +712,16 @@ fun SettingsScreen(onBack: () -> Unit) {
             ToggleRow("Unmetered networks only", "Skip checks on mobile data", cfg.wifiOnly) {
                 set(cfg.copy(wifiOnly = it))
             }
-            ToggleRow("Slow down in Battery Saver", "Check 4× less often while Battery Saver is on", cfg.slowOnSaver) {
-                set(cfg.copy(slowOnSaver = it))
-            }
+            ToggleRow(
+                "Cloud only in Battery Saver",
+                if (Cloud.enabled(ctx))
+                    "While Battery Saver is on, the phone stops checking in the background and the Cloudflare tracker " +
+                        "records playtime instead. Join and leave alerts are paused until Battery Saver turns off. " +
+                        "Servers the tracker can't see (hidden names, more than ${Cloud.MAX_SERVERS}) aren't recorded meanwhile."
+                else
+                    "Set up the Playtime tracker below to use this. Until then, Battery Saver makes background checks 4× less often.",
+                cfg.slowOnSaver,
+            ) { set(cfg.copy(slowOnSaver = it)) }
         }
 
         Panel {

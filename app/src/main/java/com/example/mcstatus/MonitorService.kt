@@ -79,7 +79,10 @@ class MonitorService : Service() {
             Keepalive.hold(this)
             val active = ServerStore.load(this).filter { it.notify || it.record }
             if (active.isEmpty()) { Keepalive.cancel(this); Keepalive.release(); stopSelf(); return }
-            val paused = pauseReason(SettingsStore.load(this)) != null
+            val cfg = SettingsStore.load(this)
+            val cloudOnly = cloudOnly(cfg)
+            showMode(cloudOnly)
+            val paused = cloudOnly || pauseReason(cfg) != null
             if (!paused) {
                 tracks.keys.retainAll(active.map { it.id }.toSet())
                 // All servers are checked together so the radio wakes once per round.
@@ -89,8 +92,24 @@ class MonitorService : Service() {
             } else {
                 tracks.clear() // re-baseline after a pause so nothing is announced late
             }
-            sleepInterval(if (paused) 60_000L else Long.MAX_VALUE)
+            // Cloud-only: no need to wake the phone; the Battery Saver broadcast ends the wait early.
+            sleepInterval(if (cloudOnly) 15 * 60_000L else if (paused) 60_000L else Long.MAX_VALUE)
         }
+    }
+
+    private fun saverOn() = (getSystemService(Context.POWER_SERVICE) as PowerManager).isPowerSaveMode
+
+    /**
+     * Battery Saver with the Cloudflare tracker set up: the phone stops checking in the background
+     * (no alerts, no phone history) and the tracker records playtime instead.
+     */
+    private fun cloudOnly(cfg: AppSettings) = cfg.slowOnSaver && saverOn() && Cloud.enabled(this)
+
+    private var shownCloudOnly: Boolean? = null
+    private fun showMode(cloudOnly: Boolean) {
+        if (shownCloudOnly == cloudOnly) return
+        shownCloudOnly = cloudOnly
+        nm().notify(1, ongoing(if (cloudOnly) "Battery Saver: Cloudflare only, alerts paused" else "Alerts on"))
     }
 
     /** Why checking is paused right now, or null if it should run. */
@@ -119,8 +138,8 @@ class MonitorService : Service() {
     private suspend fun sleepInterval(capMs: Long) {
         wake.tryReceive() // drop stale signals
         val cfg = SettingsStore.load(this)
-        val saver = (getSystemService(Context.POWER_SERVICE) as PowerManager).isPowerSaveMode
-        val factor = if (cfg.slowOnSaver && saver) 4 else 1
+        // Without the tracker, Battery Saver falls back to checking 4x less often.
+        val factor = if (cfg.slowOnSaver && saverOn() && !Cloud.enabled(this)) 4 else 1
         val target = minOf(cfg.intervalSec * 1000L * factor, capMs)
         Keepalive.schedule(this, target)
         Keepalive.release() // let the phone sleep until the next round
@@ -174,10 +193,10 @@ class MonitorService : Service() {
     )
 
     /** Android requires a notification for background watching; this one is silent, minimized, and generic. */
-    private fun ongoing() = Notification.Builder(this, "monitor_min")
+    private fun ongoing(text: String = "Alerts on") = Notification.Builder(this, "monitor_min")
         .setSmallIcon(R.drawable.ic_notification)
         .setContentTitle("MC Status")
-        .setContentText("Alerts on")
+        .setContentText(text)
         .setContentIntent(open())
         .setOngoing(true)
         .setShowWhen(false)
