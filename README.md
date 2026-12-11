@@ -99,3 +99,9 @@ Servers the tracker can't see (hidden names, more than 6 servers) aren't recorde
 If a server doesn't answer 2 pings in a row, it is treated as turned off: every player still marked online is
 counted as having left at the last time they were seen. This applies to the phone's checks and the Cloudflare
 tracker (about 2 minutes there). One retry stops a single dropped ping from splitting a session.
+
+## Server offline / back online alerts (v1.9)
+Settings > Notifications > **Server offline / back online** (on by default). For servers with Alerts on, you get
+"NAME went offline" after 2 missed pings in a row (shut down or restarting) and "NAME is back online" when it answers
+again. A restart shows as these two alerts, unless it is faster than 2 checks. No alert is sent for a server that is
+already down when watching starts. Quiet hours and Battery Saver cloud-only mode silence these like other alerts.
