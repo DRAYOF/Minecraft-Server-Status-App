@@ -1,6 +1,8 @@
 package com.example.mcstatus
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListScope
@@ -12,6 +14,12 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.text.SimpleDateFormat
@@ -33,26 +41,89 @@ private fun fmtDur(ms: Long): String {
 private fun fmtWhen(ms: Long): String = TimeFmt.dateTime(ms)
 private fun fmtDay(ms: Long): String = SimpleDateFormat("d MMM yyyy", Locale.getDefault()).format(Date(ms))
 private fun fmtHour(h: Int): String = TimeFmt.hour(h)
+private fun fmtWeekday(ms: Long): String = SimpleDateFormat("EEE", Locale.getDefault()).format(Date(ms))
+private fun fmtFullWeekday(ms: Long): String = SimpleDateFormat("EEEE", Locale.getDefault()).format(Date(ms))
+private fun fmtLongDay(ms: Long): String = SimpleDateFormat("EEEE d MMM", Locale.getDefault()).format(Date(ms))
 
+private val AvgBlue = Color(0xFF42A5F5)
+
+/**
+ * This week's playtime per day as white bars, with the member's weekday average as blue marks once
+ * enough data exists. Tapping a day shows that day's total and the weekday average underneath.
+ */
 @Composable
-fun HourBars(hours: LongArray) {
-    val mx = maxOf(hours.maxOrNull() ?: 0L, 1L)
+fun WeekBars(w: WeekStats) {
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
-    Row(
-        Modifier.fillMaxWidth().height(32.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-        verticalAlignment = Alignment.Bottom,
-    ) {
-        for (i in 0 until 24) {
-            val f = hours[i].toFloat() / mx
-            Box(
-                Modifier.weight(1f).fillMaxHeight(maxOf(f, 0.05f))
-                    .background(if (hours[i] > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant)
-            )
+    val empty = MaterialTheme.colorScheme.outlineVariant
+    var sel by remember(w.dayStarts[0]) { mutableStateOf(w.today) }
+    val avg = w.avgMs
+    // Round the top of the scale up to a whole hour so the label is tidy.
+    val peak = maxOf(w.dayMs.maxOrNull() ?: 0L, avg?.maxOrNull() ?: 0L)
+    val topH = maxOf(1L, (peak + 3_599_999L) / 3_600_000L)
+    val top = topH * 3_600_000f
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("This week", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+        Box(Modifier.size(10.dp).background(Color.White))
+        Text(" Played", fontSize = 11.sp, color = dim)
+        if (avg != null) {
+            Spacer(Modifier.width(10.dp))
+            Box(Modifier.width(12.dp).height(3.dp).background(AvgBlue))
+            Text(" Average", fontSize = 11.sp, color = dim)
         }
     }
-    Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-        for (h in listOf(0, 6, 12, 18, 24)) Text(TimeFmt.axis(h), fontSize = 10.sp, color = dim)
+    Spacer(Modifier.height(6.dp))
+    Row {
+        Column(Modifier.height(96.dp).padding(end = 4.dp), verticalArrangement = Arrangement.SpaceBetween) {
+            Text("${topH}h", fontSize = 10.sp, color = dim)
+            Text("0", fontSize = 10.sp, color = dim)
+        }
+        Column(Modifier.weight(1f)) {
+            Canvas(
+                Modifier.fillMaxWidth().height(96.dp).pointerInput(w) {
+                    detectTapGestures { o -> sel = (o.x / (size.width / 7f)).toInt().coerceIn(0, 6) }
+                }
+            ) {
+                val slot = size.width / 7f
+                val barW = slot * 0.6f
+                for (i in 0 until 7) {
+                    val x = i * slot + (slot - barW) / 2f
+                    val faded = i != sel
+                    val h = size.height * (w.dayMs[i] / top)
+                    if (w.dayMs[i] > 0)
+                        drawRect(Color.White.copy(alpha = if (faded) 0.6f else 1f), Offset(x, size.height - h), Size(barW, h))
+                    else
+                        drawRect(empty, Offset(x, size.height - 2f), Size(barW, 2f))
+                    if (avg != null && avg[i] > 0) {
+                        val y = size.height - size.height * (avg[i] / top)
+                        drawLine(AvgBlue, Offset(x - slot * 0.1f, y), Offset(x + barW + slot * 0.1f, y), strokeWidth = 3.dp.toPx())
+                    }
+                }
+            }
+            Row(Modifier.fillMaxWidth().padding(top = 2.dp)) {
+                for (i in 0 until 7) Text(
+                    fmtWeekday(w.dayStarts[i]), Modifier.weight(1f), fontSize = 10.sp, textAlign = TextAlign.Center,
+                    color = if (i == sel) MaterialTheme.colorScheme.onSurface else dim,
+                    fontWeight = if (i == w.today) FontWeight.Bold else FontWeight.Normal,
+                )
+            }
+        }
+    }
+    // Breakdown for the tapped day.
+    Spacer(Modifier.height(6.dp))
+    Text(
+        fmtLongDay(w.dayStarts[sel]) + (if (sel == w.today) " (today)" else ""),
+        style = MaterialTheme.typography.bodyMedium,
+    )
+    Stat(if (sel > w.today) "Played" else "Played that day", if (sel > w.today) "not yet" else fmtDur(w.dayMs[sel]))
+    val dayName = fmtFullWeekday(w.dayStarts[sel])
+    if (avg != null) {
+        val n = w.avgCounts[sel]
+        Stat("Average on a $dayName", fmtDur(avg[sel]) + " (${n} ${if (n == 1) "day" else "days"})")
+    } else {
+        Text(
+            "Weekday averages show after $AVG_MIN_DAYS days of data (${w.daysCollected} so far).",
+            style = MaterialTheme.typography.bodySmall, color = dim,
+        )
     }
 }
 
@@ -78,11 +149,11 @@ fun MemberCard(m: MemberStats, onMerge: () -> Unit, onSplit: () -> Unit) {
             Stat("Total time", fmtDur(m.totalMs))
             Stat("Average per active day", fmtDur(m.totalMs / m.activeDays))
             m.windowStart?.let { Stat("Usually on", "${fmtHour(it)}–${fmtHour(it + 3)}") }
-            Spacer(Modifier.height(8.dp))
-            HourBars(m.hours)
         } else {
             Text("Collecting data… ${m.sessions} of $MIN_SESSIONS sessions so far", color = dim)
         }
+        Spacer(Modifier.height(10.dp))
+        WeekBars(m.week)
         Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.End) {
             if (m.usernames.size > 1 || m.usernames.firstOrNull() != m.name)
                 TextButton(onClick = onSplit) { Text("Split") }
