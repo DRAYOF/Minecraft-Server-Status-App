@@ -43,6 +43,7 @@ private fun fmtFullWeekday(ms: Long): String = SimpleDateFormat("EEEE", Locale.g
 private fun fmtLongDay(ms: Long): String = SimpleDateFormat("EEEE d MMM", Locale.getDefault()).format(Date(ms))
 
 private val AvgBlue = Color(0xFF42A5F5)
+private val UsualAmber = Color(0xFFFFB300)
 
 /**
  * This week's playtime per day as white bars, with the member's weekday average as blue marks once
@@ -105,6 +106,56 @@ fun WeekBars(w: WeekStats) {
             }
         }
     }
+    // Usual time online per weekday: an amber bar from average start to average end, on a
+    // midnight-to-midnight scale. Late sessions that run past midnight wrap to the top.
+    Spacer(Modifier.height(14.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("Usually online", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+        Box(Modifier.size(10.dp).background(UsualAmber))
+        Text(" Typical time of day", fontSize = 11.sp, color = dim)
+    }
+    Spacer(Modifier.height(6.dp))
+    Row {
+        Box(Modifier.width(34.dp).height(150.dp)) {
+            for (h in listOf(0, 6, 12, 18, 24)) Text(
+                TimeFmt.axis(h % 24).let { if (h == 24) TimeFmt.axis(0) else it }, fontSize = 10.sp, color = dim,
+                modifier = Modifier.offset(y = (150 * h / 24 - (if (h == 24) 12 else if (h == 0) 0 else 6)).dp),
+            )
+        }
+        Column(Modifier.weight(1f)) {
+            Canvas(
+                Modifier.fillMaxWidth().height(150.dp).pointerInput(w) {
+                    detectTapGestures { o -> sel = (o.x / (size.width / 7f)).toInt().coerceIn(0, 6) }
+                }
+            ) {
+                val slot = size.width / 7f
+                val barW = slot * 0.5f
+                for (h in listOf(0, 6, 12, 18, 24)) {
+                    val y = size.height * h / 24f
+                    drawLine(empty, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
+                }
+                for (i in 0 until 7) {
+                    val st = w.usualStart[i]
+                    if (st < 0) continue
+                    val x = i * slot + (slot - barW) / 2f
+                    val c = UsualAmber.copy(alpha = if (i == sel) 1f else 0.65f)
+                    val end = st + maxOf(w.usualLen[i], 10)
+                    fun seg(a: Int, b: Int) = drawRect(
+                        c, Offset(x, size.height * a / 1440f), Size(barW, maxOf(2f, size.height * (b - a) / 1440f)),
+                    )
+                    seg(st, minOf(end, 1440))
+                    if (end > 1440) seg(0, end - 1440)
+                }
+            }
+            Row(Modifier.fillMaxWidth().padding(top = 2.dp)) {
+                for (i in 0 until 7) Text(
+                    fmtWeekday(w.dayStarts[i]), Modifier.weight(1f), fontSize = 10.sp, textAlign = TextAlign.Center,
+                    color = if (i == sel) MaterialTheme.colorScheme.onSurface else dim,
+                    fontWeight = if (i == w.today) FontWeight.Bold else FontWeight.Normal,
+                )
+            }
+        }
+    }
     // Breakdown for the tapped day.
     Spacer(Modifier.height(6.dp))
     Text(
@@ -117,6 +168,22 @@ fun WeekBars(w: WeekStats) {
         Stat("Sessions that day", w.daySessions[sel].toString())
     }
     val dayName = fmtFullWeekday(w.dayStarts[sel])
+    if (w.usualStart[sel] >= 0) {
+        val n = w.usualCount[sel]
+        Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), Arrangement.SpaceBetween) {
+            Text("Usually on ${dayName}s")
+            Text(
+                TimeFmt.clock(w.usualStart[sel]) + "–" + TimeFmt.clock(w.usualStart[sel] + w.usualLen[sel]),
+                color = UsualAmber,
+            )
+        }
+        Text(
+            "Based on $n $dayName ${if (n == 1) "session" else "sessions"}. Sessions under 10 minutes are left out.",
+            style = MaterialTheme.typography.bodySmall, color = dim,
+        )
+    } else {
+        Text("No $dayName sessions of 10 minutes or more yet.", style = MaterialTheme.typography.bodySmall, color = dim)
+    }
     if (avg != null) {
         val n = w.avgCounts[sel]
         Stat("Average on a $dayName", fmtDur(avg[sel]) + " (${n} ${if (n == 1) "day" else "days"})")
@@ -161,7 +228,6 @@ fun MemberCard(m: MemberStats, onMerge: () -> Unit, onSplit: () -> Unit) {
         Stat("Per day played", "${fmtDur(m.totalMs / m.activeDays)} · " +
             "%.1f sessions".format(m.sessions.toDouble() / m.activeDays))
         Stat("Average session", fmtDur(m.totalMs / maxOf(m.sessions, 1)))
-        m.windowStart?.let { Stat("Usually on", "${fmtHour(it)}–${fmtHour(it + 3)}") }
         Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.End) {
             if (m.usernames.size > 1 || m.usernames.firstOrNull() != m.name)
                 TextButton(onClick = onSplit) { Text("Split") }

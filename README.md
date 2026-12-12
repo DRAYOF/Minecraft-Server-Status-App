@@ -112,3 +112,9 @@ sessions), This week, the weekly bar chart (tap a day for its playtime and numbe
 sessions, days played, per day played, average session, usually on). Weekday averages (blue marks) still need 14 days.
 For merged members, one username leaving and another joining within the check gap (at least 5 minutes) is an account
 switch and counts as one session. Only time actually seen online is counted; the gap itself is not.
+
+## Usually online per weekday (v2.1)
+Player cards have a second chart, **Usually online**: one amber bar per weekday from the player's average start time
+to average end time on that day of the week (sessions under 10 minutes are left out; start times are averaged around
+the clock so late nights work; bars past midnight wrap to the top). Tap a day for "Usually on Saturdays 14:00–17:30"
+and how many sessions it is based on. This replaces the single "Usually on" line.
