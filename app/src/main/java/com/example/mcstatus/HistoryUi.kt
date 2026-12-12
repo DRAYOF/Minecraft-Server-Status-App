@@ -26,9 +26,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** A member's averages are shown once they have this many recorded sessions. */
-private const val MIN_SESSIONS = 3
-
 private fun fmtDur(ms: Long): String {
     val m = ms / 60_000
     return when {
@@ -114,7 +111,11 @@ fun WeekBars(w: WeekStats) {
         fmtLongDay(w.dayStarts[sel]) + (if (sel == w.today) " (today)" else ""),
         style = MaterialTheme.typography.bodyMedium,
     )
-    Stat(if (sel > w.today) "Played" else "Played that day", if (sel > w.today) "not yet" else fmtDur(w.dayMs[sel]))
+    if (sel > w.today) Stat("Played", "not yet")
+    else {
+        Stat("Played that day", fmtDur(w.dayMs[sel]))
+        Stat("Sessions that day", w.daySessions[sel].toString())
+    }
     val dayName = fmtFullWeekday(w.dayStarts[sel])
     if (avg != null) {
         val n = w.avgCounts[sel]
@@ -143,17 +144,24 @@ fun MemberCard(m: MemberStats, onMerge: () -> Unit, onSplit: () -> Unit) {
             style = MaterialTheme.typography.bodySmall, color = dim,
         )
         Spacer(Modifier.height(8.dp))
-        if (m.sessions >= MIN_SESSIONS) {
-            Stat("Sessions", m.sessions.toString())
-            Stat("Average session", fmtDur(m.totalMs / m.sessions))
-            Stat("Total time", fmtDur(m.totalMs))
-            Stat("Average per active day", fmtDur(m.totalMs / m.activeDays))
-            m.windowStart?.let { Stat("Usually on", "${fmtHour(it)}–${fmtHour(it + 3)}") }
-        } else {
-            Text("Collecting data… ${m.sessions} of $MIN_SESSIONS sessions so far", color = dim)
-        }
+        // Shown from the first session: what happened per day comes first, then the overall numbers.
+        val w = m.week
+        val todaySessions = w.daySessions[w.today]
+        Stat("Today", "${fmtDur(w.dayMs[w.today])} · $todaySessions ${if (todaySessions == 1) "session" else "sessions"}")
+        val weekMs = w.dayMs.sum()
+        val weekSessions = w.daySessions.sum()
+        Stat("This week", "${fmtDur(weekMs)} · $weekSessions ${if (weekSessions == 1) "session" else "sessions"}")
         Spacer(Modifier.height(10.dp))
-        WeekBars(m.week)
+        WeekBars(w)
+        Spacer(Modifier.height(10.dp))
+        Text("All time", style = MaterialTheme.typography.labelLarge)
+        Stat("Total time", fmtDur(m.totalMs))
+        Stat("Sessions", m.sessions.toString())
+        Stat("Days played", m.activeDays.toString())
+        Stat("Per day played", "${fmtDur(m.totalMs / m.activeDays)} · " +
+            "%.1f sessions".format(m.sessions.toDouble() / m.activeDays))
+        Stat("Average session", fmtDur(m.totalMs / maxOf(m.sessions, 1)))
+        m.windowStart?.let { Stat("Usually on", "${fmtHour(it)}–${fmtHour(it + 3)}") }
         Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.End) {
             if (m.usernames.size > 1 || m.usernames.firstOrNull() != m.name)
                 TextButton(onClick = onSplit) { Text("Split") }
@@ -256,8 +264,8 @@ fun LazyListScope.historyItems(
             Spacer(Modifier.height(8.dp))
             Text(
                 "Times are measured at each check, so lengths are accurate to about your check interval. " +
-                    "Averages appear after $MIN_SESSIONS sessions per member. " +
-                    "Use Merge to combine usernames that belong to the same person.",
+                    "Stats show from the first session. " +
+                    "Use Merge to combine usernames that belong to the same person; switching between them counts as one session.",
                 style = MaterialTheme.typography.bodySmall, color = dim,
             )
             if (recording && status != null && !status.fullPlayerList && status.online > status.players.size) {

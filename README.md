@@ -105,3 +105,10 @@ Settings > Notifications > **Server offline / back online** (on by default). For
 "NAME went offline" after 2 missed pings in a row (shut down or restarting) and "NAME is back online" when it answers
 again. A restart shows as these two alerts, unless it is faster than 2 checks. No alert is sent for a server that is
 already down when watching starts. Quiet hours and Battery Saver cloud-only mode silence these like other alerts.
+
+## Player cards show data right away (v2.0)
+Player cards no longer wait for 3 sessions. From the first session each card shows, in this order: Today (playtime and
+sessions), This week, the weekly bar chart (tap a day for its playtime and number of sessions), then All time (total,
+sessions, days played, per day played, average session, usually on). Weekday averages (blue marks) still need 14 days.
+For merged members, one username leaving and another joining within the check gap (at least 5 minutes) is an account
+switch and counts as one session. Only time actually seen online is counted; the gap itself is not.
