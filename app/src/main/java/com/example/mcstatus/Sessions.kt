@@ -12,9 +12,9 @@ import org.json.JSONObject
 class MemberStats(
     val name: String,
     val usernames: List<String>, // every in-game name merged into this member (just [name] if unmerged)
-    val sessions: Int,
+    val sessions: Int,          // play sessions (switching between merged usernames doesn't start a new one)
     val totalMs: Long,
-    val lastStart: Long,
+    val lastStart: Long,        // start of the latest session
     val lastEnd: Long,
     val online: Boolean,
     val hours: LongArray,       // ms spent online in each hour of the day (local time)
@@ -33,12 +33,20 @@ class WeekStats(
     val dayStarts: LongArray, // local midnight of Monday..Sunday
     val today: Int,           // 0 = Monday
     val dayMs: LongArray,
+    val daySessions: IntArray, // sessions started on each day
     val avgMs: LongArray?,
     val avgCounts: IntArray,  // how many of each weekday went into the average
     val daysCollected: Int,
+    // Usual time online per weekday (Mon..Sun), from sessions of USUAL_MIN_MS or longer:
+    val usualStart: IntArray, // average start, minutes after midnight (-1 = no data)
+    val usualLen: IntArray,   // average length in minutes
+    val usualCount: IntArray, // sessions it is based on
 )
 
-/** The blue weekday average shows once this many full days of data exist for a member. */
+/** Sessions shorter than this are left out of the usual time online. */
+const val USUAL_MIN_MS = 10 * 60_000L
+
+/** The orange weekday average shows once this many full days of data exist for a member. */
 const val AVG_MIN_DAYS = 14
 
 class History(val since: Long?, val sessionCount: Int, val members: List<MemberStats>)
@@ -368,13 +376,41 @@ object Sessions {
     /** 0 = Monday .. 6 = Sunday. */
     private fun weekday(cal: Calendar): Int = (cal.get(Calendar.DAY_OF_WEEK) + 5) % 7
 
-    private fun weekStats(cal: Calendar, daily: Map<Long, Long>, firstStart: Long, now: Long): WeekStats {
+    /**
+     * Average start time and length per weekday. Start times are averaged around the clock (so 23:30
+     * and 00:30 average to midnight, not noon).
+     */
+    private fun usual(cal: Calendar, spans: List<LongArray>): Triple<IntArray, IntArray, IntArray> {
+        val sx = DoubleArray(7); val sy = DoubleArray(7); val len = LongArray(7); val n = IntArray(7)
+        for (sp in spans) {
+            if (sp[1] - sp[0] < USUAL_MIN_MS) continue
+            cal.timeInMillis = sp[0]
+            val w = weekday(cal)
+            val m = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+            val a = 2 * Math.PI * m / 1440.0
+            sx[w] += Math.cos(a); sy[w] += Math.sin(a)
+            len[w] += sp[1] - sp[0]; n[w]++
+        }
+        val start = IntArray(7) { w ->
+            if (n[w] == 0) -1
+            else ((Math.toDegrees(Math.atan2(sy[w], sx[w])) / 360.0 * 1440.0 + 1440.0) % 1440.0).toInt()
+        }
+        val avgLen = IntArray(7) { if (n[it] == 0) 0 else (len[it] / n[it] / 60_000L).toInt() }
+        return Triple(start, avgLen, n)
+    }
+
+    private fun weekStats(
+        cal: Calendar, daily: Map<Long, Long>, dailyCount: Map<Long, Int>, spans: List<LongArray>,
+        firstStart: Long, now: Long,
+    ): WeekStats {
+        val (uStart, uLen, uCount) = usual(cal, spans)
         val todayStart = midnight(cal, now)
         val today = weekday(cal)
         cal.add(Calendar.DAY_OF_MONTH, -today)
         val starts = LongArray(7)
         for (i in 0 until 7) { starts[i] = cal.timeInMillis; cal.add(Calendar.DAY_OF_MONTH, 1) }
         val dayMs = LongArray(7) { daily[starts[it]] ?: 0L }
+        val daySessions = IntArray(7) { dailyCount[starts[it]] ?: 0 }
         // Average each weekday over the days from first seen up to yesterday (today isn't over yet).
         val sum = LongArray(7)
         val cnt = IntArray(7)
@@ -389,7 +425,7 @@ object Sessions {
             d = cal.timeInMillis
         }
         val avg = if (n >= AVG_MIN_DAYS) LongArray(7) { if (cnt[it] > 0) sum[it] / cnt[it] else 0L } else null
-        return WeekStats(starts, today, dayMs, avg, cnt, n)
+        return WeekStats(starts, today, dayMs, daySessions, avg, cnt, n, uStart, uLen, uCount)
     }
 
     @Synchronized
@@ -438,7 +474,22 @@ object Sessions {
         val cal = Calendar.getInstance()
         val tz = TimeZone.getDefault()
         val members = rows.map { (name, list) ->
-            total += list.size
+            // Group intervals into play sessions. For a merged member, one username leaving and another
+            // joining within the check gap is an account switch: the same session continues. Only the
+            // time actually seen online is counted, never the gap itself.
+            val merged = names[name]!!.size > 1
+            val sessionStarts = mutableListOf<Long>()
+            val spans = mutableListOf<LongArray>() // [start, end] of each play session
+            var prevEnd = Long.MIN_VALUE
+            for (s in list) {
+                if (!(merged && sessionStarts.isNotEmpty() && s[0] - prevEnd <= gap)) {
+                    sessionStarts.add(s[0]); spans.add(longArrayOf(s[0], s[1]))
+                } else spans.last()[1] = maxOf(spans.last()[1], s[1])
+                prevEnd = maxOf(prevEnd, s[1])
+            }
+            total += sessionStarts.size
+            val dailyCount = HashMap<Long, Int>() // local midnight -> sessions started that day
+            for (st in sessionStarts) { val d = midnight(cal, st); dailyCount[d] = (dailyCount[d] ?: 0) + 1 }
             val hours = LongArray(24)
             val days = HashSet<Long>()
             val daily = HashMap<Long, Long>() // local midnight -> ms played that day
@@ -479,10 +530,11 @@ object Sessions {
             }
             val last = list.last()
             MemberStats(
-                name, names[name]!!.sortedWith(String.CASE_INSENSITIVE_ORDER), list.size, totalMs, last[0], last[1],
+                name, names[name]!!.sortedWith(String.CASE_INSENSITIVE_ORDER), sessionStarts.size, totalMs,
+                sessionStarts.last(), last[1],
                 last[2] == 1L && now - last[1] <= gap,
-                hours, if (best >= 0) best else null, maxOf(days.size, 1),
-                weekStats(cal, daily, list.first()[0], now),
+                hours, if (best >= 0) best else null, maxOf(daily.count { it.value > 0 }, 1),
+                weekStats(cal, daily, dailyCount, spans, list.first()[0], now),
             )
         }.sortedWith(compareByDescending<MemberStats> { it.online }.thenByDescending { it.lastEnd })
         return History(if (minStart == Long.MAX_VALUE) null else minStart, total, members)

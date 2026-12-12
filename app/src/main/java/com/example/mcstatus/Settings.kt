@@ -64,6 +64,15 @@ object TimeFmt {
         SimpleDateFormat(if (use24h.value) "EEE d MMM, HH:mm" else "EEE d MMM, h:mm a", Locale.getDefault())
             .format(Date(ms))
 
+    /** Minutes after midnight as a clock time, e.g. "14:05" or "2:05 PM". Wraps past midnight. */
+    fun clock(min: Int): String {
+        val m = ((min % 1440) + 1440) % 1440
+        val h = m / 60
+        if (use24h.value) return "%02d:%02d".format(h, m % 60)
+        val h12 = if (h % 12 == 0) 12 else h % 12
+        return "%d:%02d %s".format(h12, m % 60, if (h < 12) "AM" else "PM")
+    }
+
     /** A whole hour, e.g. "14:00" or "2 PM". */
     fun hour(h: Int): String {
         val x = ((h % 24) + 24) % 24
