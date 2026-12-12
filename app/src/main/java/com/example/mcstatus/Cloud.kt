@@ -89,7 +89,7 @@ object Cloud {
     }
 
     /** Plain-English reason with what to do about it. */
-    private fun explain(e: Exception): String = when (e) {
+    internal fun explain(e: Exception): String = when (e) {
         is java.net.UnknownHostException ->
             "Can't find that address. Check the tracker address (it ends in workers.dev) and that the phone is online."
         is java.net.SocketTimeoutException -> "The tracker didn't answer in time. Check your internet and try again."
@@ -101,7 +101,7 @@ object Cloud {
         else -> e.message ?: e.javaClass.simpleName
     }
 
-    private fun call(method: String, url: String, token: String, body: String?): String {
+    internal fun call(method: String, url: String, token: String, body: String?): String {
         val c = URL(url).openConnection() as HttpURLConnection
         try {
             c.requestMethod = method

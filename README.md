@@ -118,3 +118,25 @@ Player cards have a second chart, **Usually online**: one amber bar per weekday 
 to average end time on that day of the week (sessions under 10 minutes are left out; start times are averaged around
 the clock so late nights work; bars past midnight wrap to the top). Tap a day for "Usually on Saturdays 14:00–17:30"
 and how many sessions it is based on. This replaces the single "Usually on" line.
+
+## Game chat in the app (read-only)
+
+Read the in-game chat of a server on your phone. A small **client-side** Fabric mod (folder `mod/`, Minecraft 26.3)
+copies every chat line you see to your Playtime tracker; the app's **Chat** screen reads it from there.
+No server admin access or server plugin is needed. It never types or sends anything in game.
+
+It only works while Minecraft is open on your PC and joined to the server. The Chat screen says
+"Game connected", "Minecraft open, not in a server" or "Game not running".
+
+### Setup
+1. The Playtime tracker must be set up (see above). After this update, run **Deploy playtime tracker** once.
+2. Download the mod: Actions > **Build chat mod** > latest run > Artifacts > `mcstatus-chat-mod` (a zip with the `.jar`).
+3. Install Fabric Loader for 26.3, then put the `.jar` and **Fabric API** (for 26.3) into `.minecraft/mods`.
+4. Start Minecraft once. It creates `.minecraft/config/mcstatus-chat.json`. Close the game and edit it:
+   ```json
+   { "enabled": true, "url": "https://mc-status-tracker.NAME.workers.dev", "token": "same token as in the app" }
+   ```
+5. Start Minecraft and join the server. Open the app > **Chat**.
+
+The tracker keeps the newest 500 lines. Single-player chat is never sent. The token stays only in that
+config file on your PC; never commit it.

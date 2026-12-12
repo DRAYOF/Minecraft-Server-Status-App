@@ -1,0 +1,20 @@
+{
+	"schemaVersion": 1,
+	"id": "mcstatus-chat",
+	"version": "${version}",
+	"name": "MC Status Chat Bridge",
+	"description": "Copies the chat you see in multiplayer to your MC Status tracker, so the MC Status Android app can show it. Read-only: it never sends anything in game.",
+	"authors": ["DRAYOF"],
+	"contact": { "sources": "https://github.com/DRAYOF/Minecraft-Server-Status-App" },
+	"license": "MIT",
+	"environment": "client",
+	"entrypoints": {
+		"client": ["com.example.mcstatuschat.ChatBridge"]
+	},
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~26.3",
+		"java": ">=25",
+		"fabric-api": "*"
+	}
+}

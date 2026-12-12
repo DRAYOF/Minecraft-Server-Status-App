@@ -131,6 +131,7 @@ fun App() {
     var pendingId by remember { mutableStateOf<String?>(null) }
     val fg by inForeground
     var showSettings by remember { mutableStateOf(false) }
+    var showChat by remember { mutableStateOf(false) }
     var refreshTick by remember { mutableIntStateOf(0) }
     var refreshing by remember { mutableStateOf(false) }
     var histTick by remember { mutableIntStateOf(0) }
@@ -261,6 +262,8 @@ fun App() {
     Column(Modifier.fillMaxSize().statusBarsPadding().padding(16.dp)) {
         if (showSettings) {
             SettingsScreen { showSettings = false }
+        } else if (showChat) {
+            ChatScreen { showChat = false }
         } else if (sel == null) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("SERVERS", style = MaterialTheme.typography.titleMedium, letterSpacing = 3.sp)
@@ -275,6 +278,7 @@ fun App() {
                     Text(if (refreshing) "Refreshing…" else "↻ Refresh")
                 }
                 TextButton(onClick = { showSettings = true }) { Text("Settings") }
+                TextButton(onClick = { showChat = true }) { Text("Chat") }
             }
             if (servers.isEmpty()) Text("No servers yet. Tap + Add to add one.", color = Dim)
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {

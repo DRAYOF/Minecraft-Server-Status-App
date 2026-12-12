@@ -6,6 +6,9 @@
 //   GET  /                  -> plain "running" text, no data
 //   PUT  /api/servers       -> body {"servers":["host:port", ...]}: which servers to watch (max 6)
 //   GET  /api/sessions      -> sessions changed since ?cursor=..., plus every session still open
+//   POST /api/chat          -> from the Minecraft client mod: {"server","player","lines":[{"t","from","text"}]}
+//                              (empty lines = "game still running" heartbeat)
+//   GET  /api/chat          -> chat lines with id > ?after=..., plus when the game last checked in
 import { connect } from "cloudflare:sockets";
 import { DurableObject } from "cloudflare:workers";
 
@@ -16,6 +19,9 @@ const OFFLINE_AFTER_FAILS = 2;      // pings failed this many times in a row: se
 const PARTIAL_GAP_MS = 10 * 60_000; // partial player list: unseen this long counts as left
 const KEEP_MS = 400 * 86_400_000;   // keep a bit over a year of sessions
 const PAGE = 2000;
+const CHAT_KEEP = 500;              // keep the newest chat lines only
+const CHAT_MAX_BATCH = 50;          // lines per POST from the mod
+const CHAT_MAX_TEXT = 1024;         // characters per line
 
 // ---------- address helpers (same rules as the app's parseAddress) ----------
 
@@ -148,6 +154,44 @@ export class Tracker extends DurableObject {
     // v2: count failed pings in a row.
     const cols = this.sql.exec("PRAGMA table_info(servers)").toArray().map((c) => c.name);
     if (!cols.includes("fails")) this.sql.exec("ALTER TABLE servers ADD COLUMN fails INTEGER NOT NULL DEFAULT 0");
+    // v3: game chat relayed by the client mod.
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS chat (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, t INTEGER NOT NULL, server TEXT, sender TEXT, text TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS chat_game (k INTEGER PRIMARY KEY CHECK (k = 1), seen INTEGER, server TEXT, player TEXT);
+    `);
+  }
+
+  // ---------- game chat ----------
+
+  chatPost(body, now) {
+    const server = String((body && body.server) || "").slice(0, 255) || null;
+    const player = String((body && body.player) || "").slice(0, 32) || null;
+    const lines = Array.isArray(body && body.lines) ? body.lines.slice(-CHAT_MAX_BATCH) : [];
+    for (const l of lines) {
+      const text = String((l && l.text) || "").slice(0, CHAT_MAX_TEXT);
+      if (!text.trim()) continue;
+      const t = Number.isFinite(l.t) && Math.abs(l.t - now) < 86_400_000 ? Math.round(l.t) : now;
+      const sender = l.from ? String(l.from).slice(0, 32) : null;
+      this.sql.exec("INSERT INTO chat(t, server, sender, text) VALUES(?,?,?,?)", t, server, sender, text);
+    }
+    this.sql.exec(
+      "INSERT INTO chat_game(k, seen, server, player) VALUES(1,?,?,?) " +
+      "ON CONFLICT(k) DO UPDATE SET seen=excluded.seen, server=excluded.server, player=excluded.player",
+      now, server, player);
+    if (lines.length) this.sql.exec(
+      "DELETE FROM chat WHERE id <= (SELECT id FROM chat ORDER BY id DESC LIMIT 1 OFFSET ?)", CHAT_KEEP);
+    return { ok: true };
+  }
+
+  chatGet(after, now) {
+    const a = Number(after) || 0;
+    const lines = this.sql.exec(
+      "SELECT id, t, server, sender, text FROM chat WHERE id > ? ORDER BY id DESC LIMIT ?", a, CHAT_KEEP)
+      .toArray().reverse()
+      .map((r) => ({ id: r.id, t: r.t, server: r.server, from: r.sender, text: r.text }));
+    const g = this.sql.exec("SELECT seen, server, player FROM chat_game WHERE k=1").toArray()[0] || null;
+    return { now, lines, game: g ? { seen: g.seen, server: g.server, player: g.player } : null };
   }
 
   list() {
@@ -293,6 +337,13 @@ export default {
     }
     if (url.pathname === "/api/sessions" && req.method === "GET")
       return json(await stub(env).sessions(url.searchParams.get("cursor")));
+    if (url.pathname === "/api/chat" && req.method === "POST") {
+      const body = await req.json().catch(() => null);
+      if (!body) return json({ error: "Send JSON." }, 400);
+      return json(await stub(env).chatPost(body, Date.now()));
+    }
+    if (url.pathname === "/api/chat" && req.method === "GET")
+      return json(await stub(env).chatGet(url.searchParams.get("after"), Date.now()));
     return json({ error: "Not found" }, 404);
   },
 
