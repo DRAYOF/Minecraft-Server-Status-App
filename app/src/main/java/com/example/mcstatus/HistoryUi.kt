@@ -19,7 +19,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.geometry.Size
@@ -69,11 +74,7 @@ private fun LegendChip(color: Color, swatchW: androidx.compose.ui.unit.Dp, label
 }
 
 @Composable
-private fun DetailRow(k: String, v: String) =
-    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), Arrangement.SpaceBetween) {
-        Text(k, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(v)
-    }
+private fun DetailRow(k: String, v: String) = InfoRow(k, AnnotatedString(v), vertical = 3.dp)
 private val UsualAmber = Color(0xFFFFB300)
 
 /**
@@ -156,7 +157,10 @@ fun WeekBars(w: WeekStats) {
                     if (selected && i <= w.today) {
                         val label = measurer.measure(fmtDur(w.dayMs[i]), valueStyle)
                         val y = (size.height - maxOf(h, ah) - label.size.height - 4.dp.toPx()).coerceAtLeast(0f)
-                        drawText(label, topLeft = Offset(i * slot + (slot - label.size.width) / 2f, y))
+                        // Centered on the bar, but kept inside the chart at the left and right edges.
+                        val lx = (i * slot + (slot - label.size.width) / 2f)
+                            .coerceIn(0f, maxOf(0f, size.width - label.size.width))
+                        drawText(label, topLeft = Offset(lx, y))
                     }
                 }
             }
@@ -244,13 +248,14 @@ fun WeekBars(w: WeekStats) {
         }
         if (avg != null) {
             val n = w.avgCounts[sel]
-            Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), Arrangement.SpaceBetween) {
-                Text("$dayName average", color = dim)
-                Row {
-                    Text(fmtDur(avg[sel]), color = AvgOrange, fontWeight = FontWeight.SemiBold)
-                    Text(" · $n ${if (n == 1) "day" else "days"}", color = dim)
-                }
-            }
+            InfoRow(
+                "$dayName average",
+                buildAnnotatedString {
+                    withStyle(SpanStyle(color = AvgOrange, fontWeight = FontWeight.SemiBold)) { append(fmtDur(avg[sel])) }
+                    withStyle(SpanStyle(color = dim)) { append(" · $n ${if (n == 1) "day" else "days"}") }
+                },
+                vertical = 3.dp,
+            )
             // Played vs usual for this weekday.
             if (sel <= w.today && avg[sel] > 0) {
                 val ratio = (w.dayMs[sel].toFloat() / avg[sel]).coerceIn(0f, 1f)
@@ -278,13 +283,16 @@ fun WeekBars(w: WeekStats) {
         }
         if (w.usualStart[sel] >= 0) {
             val n = w.usualCount[sel]
-            Row(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 2.dp), Arrangement.SpaceBetween) {
-                Text("Usually on ${dayName}s", color = dim)
-                Text(
-                    TimeFmt.clock(w.usualStart[sel]) + "–" + TimeFmt.clock(w.usualStart[sel] + w.usualLen[sel]),
-                    color = UsualAmber, fontWeight = FontWeight.SemiBold,
-                )
-            }
+            Spacer(Modifier.height(4.dp))
+            InfoRow(
+                "Usually on ${dayName}s",
+                buildAnnotatedString {
+                    withStyle(SpanStyle(color = UsualAmber, fontWeight = FontWeight.SemiBold)) {
+                        append(TimeFmt.clock(w.usualStart[sel]) + "–" + TimeFmt.clock(w.usualStart[sel] + w.usualLen[sel]))
+                    }
+                },
+                vertical = 2.dp,
+            )
             Text(
                 "Based on $n $dayName ${if (n == 1) "session" else "sessions"}. Sessions under 10 minutes are left out.",
                 style = MaterialTheme.typography.bodySmall, color = dim,
@@ -301,8 +309,11 @@ fun MemberCard(m: MemberStats, onMerge: () -> Unit, onSplit: () -> Unit) {
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
     Panel {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(m.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-            if (m.online) Text("● online now", style = MaterialTheme.typography.bodySmall)
+            Text(
+                m.name, Modifier.weight(1f).padding(end = 8.dp), style = MaterialTheme.typography.titleMedium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            if (m.online) Text("● online now", style = MaterialTheme.typography.bodySmall, maxLines = 1)
         }
         if (m.usernames.size > 1 || m.usernames.firstOrNull() != m.name)
             Text("Usernames: " + m.usernames.joinToString(", "), style = MaterialTheme.typography.bodySmall, color = dim)

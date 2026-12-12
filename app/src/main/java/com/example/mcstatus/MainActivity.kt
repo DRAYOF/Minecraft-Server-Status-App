@@ -446,9 +446,22 @@ fun ServerDialog(initial: Server?, onSave: (String, String) -> Unit, onDelete: (
 }
 
 @Composable
-fun Stat(k: String, v: String) = Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), Arrangement.SpaceBetween) {
-    Text(k, color = Dim); Spacer(Modifier.width(12.dp)); Text(v, Modifier.weight(1f, fill = false))
-}
+fun Stat(k: String, v: String) = InfoRow(k, androidx.compose.ui.text.AnnotatedString(v))
+
+/**
+ * A label on the left and its value on the right, neat for any length: the value keeps its natural
+ * width up to 60% of the row and wraps right-aligned beyond that; the label takes the rest and wraps
+ * too, so the two never touch or overlap.
+ */
+@Composable
+fun InfoRow(k: String, v: androidx.compose.ui.text.AnnotatedString, vertical: androidx.compose.ui.unit.Dp = 2.dp) =
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = vertical)) {
+        val maxValue = maxWidth * 0.6f
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+            Text(k, Modifier.weight(1f).padding(end = 12.dp), color = Dim)
+            Text(v, Modifier.widthIn(max = maxValue), textAlign = androidx.compose.ui.text.style.TextAlign.End)
+        }
+    }
 
 @Composable
 fun Result(s: ServerStatus, history: LazyListScope.() -> Unit = {}) {
