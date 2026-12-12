@@ -14,7 +14,14 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
@@ -42,11 +49,35 @@ private fun fmtWeekday(ms: Long): String = SimpleDateFormat("EEE", Locale.getDef
 private fun fmtFullWeekday(ms: Long): String = SimpleDateFormat("EEEE", Locale.getDefault()).format(Date(ms))
 private fun fmtLongDay(ms: Long): String = SimpleDateFormat("EEEE d MMM", Locale.getDefault()).format(Date(ms))
 
-private val AvgBlue = Color(0xFF42A5F5)
+private val AvgOrange = Color(0xFFFF8A3D)
+private val GridColor = Color(0xFF2A2A2A)
+private val AxisColor = Color(0xFF333333)
+private val SelectBg = Color(0xFF1D1D1D)
+private val DetailBg = Color(0xFF171717)
+private val DetailLine = Color(0xFF262626)
+
+@Composable
+private fun LegendChip(color: Color, swatchW: androidx.compose.ui.unit.Dp, label: String) {
+    Row(
+        Modifier.background(Color(0xFF1A1A1A), RoundedCornerShape(10.dp))
+            .border(1.dp, Color(0xFF2A2A2A), RoundedCornerShape(10.dp)).padding(horizontal = 8.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.width(swatchW).height(10.dp).background(color, RoundedCornerShape(2.dp)))
+        Text(" $label", fontSize = 11.sp, color = Color(0xFFBDBDBD))
+    }
+}
+
+@Composable
+private fun DetailRow(k: String, v: String) =
+    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), Arrangement.SpaceBetween) {
+        Text(k, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(v)
+    }
 private val UsualAmber = Color(0xFFFFB300)
 
 /**
- * This week's playtime per day as white bars, with the member's weekday average as blue marks once
+ * This week's playtime per day as white bars, with the member's weekday average as slim orange bars once
  * enough data exists. Tapping a day shows that day's total and the weekday average underneath.
  */
 @Composable
@@ -60,49 +91,84 @@ fun WeekBars(w: WeekStats) {
     val topH = maxOf(1L, (peak + 3_599_999L) / 3_600_000L)
     val top = topH * 3_600_000f
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("This week", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
-        Box(Modifier.size(10.dp).background(Color.White))
-        Text(" Played", fontSize = 11.sp, color = dim)
-        if (avg != null) {
-            Spacer(Modifier.width(10.dp))
-            Box(Modifier.width(12.dp).height(3.dp).background(AvgBlue))
-            Text(" Average", fontSize = 11.sp, color = dim)
-        }
+        Text("This week", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+        LegendChip(Color.White.copy(alpha = 0.85f), 10.dp, "Played")
+        if (avg != null) { Spacer(Modifier.width(6.dp)); LegendChip(AvgOrange, 6.dp, "Average") }
     }
-    Spacer(Modifier.height(6.dp))
+    Spacer(Modifier.height(14.dp))
+    val measurer = rememberTextMeasurer()
+    val valueStyle = TextStyle(color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+    val chartH = 120.dp
     Row {
-        Column(Modifier.height(96.dp).padding(end = 4.dp), verticalArrangement = Arrangement.SpaceBetween) {
-            Text("${topH}h", fontSize = 10.sp, color = dim)
-            Text("0", fontSize = 10.sp, color = dim)
+        // Hour labels, one per gridline.
+        Box(Modifier.width(26.dp).height(chartH)) {
+            for (h in 0..topH.toInt()) Text(
+                if (h == 0) "0" else "${h}h", fontSize = 10.sp, color = dim,
+                modifier = Modifier.offset(y = chartH * (1f - h / topH.toFloat()) - 6.dp),
+            )
         }
         Column(Modifier.weight(1f)) {
             Canvas(
-                Modifier.fillMaxWidth().height(96.dp).pointerInput(w) {
+                Modifier.fillMaxWidth().height(chartH).pointerInput(w) {
                     detectTapGestures { o -> sel = (o.x / (size.width / 7f)).toInt().coerceIn(0, 6) }
                 }
             ) {
                 val slot = size.width / 7f
-                val barW = slot * 0.6f
+                val dash = PathEffect.dashPathEffect(floatArrayOf(6f, 6f))
+                for (h in 1..topH.toInt()) {
+                    val y = size.height * (1f - h / topH.toFloat())
+                    drawLine(GridColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f, pathEffect = dash)
+                }
+                drawLine(AxisColor, Offset(0f, size.height), Offset(size.width, size.height), strokeWidth = 1.5f)
+                // Soft highlight behind the selected day.
+                drawRoundRect(
+                    SelectBg, Offset(sel * slot + slot * 0.06f, 0f), Size(slot * 0.88f, size.height),
+                    CornerRadius(10.dp.toPx()),
+                )
                 for (i in 0 until 7) {
+                    val selected = i == sel
+                    val barW = slot * 0.6f
                     val x = i * slot + (slot - barW) / 2f
-                    val faded = i != sel
                     val h = size.height * (w.dayMs[i] / top)
                     if (w.dayMs[i] > 0)
-                        drawRect(Color.White.copy(alpha = if (faded) 0.6f else 1f), Offset(x, size.height - h), Size(barW, h))
+                        drawRoundRect(
+                            if (selected) Color.White else Color.White.copy(alpha = 0.42f),
+                            Offset(x, size.height - h), Size(barW, h), CornerRadius(6.dp.toPx()),
+                        )
                     else
-                        drawRect(empty, Offset(x, size.height - 2f), Size(barW, 2f))
+                        drawRoundRect(AxisColor, Offset(i * slot + slot * 0.25f, size.height - 3f), Size(slot * 0.5f, 3f), CornerRadius(2f))
+                    // Weekday average: a slim orange bar over the played bar, outlined so it stands apart.
+                    var ah = 0f
                     if (avg != null && avg[i] > 0) {
-                        val y = size.height - size.height * (avg[i] / top)
-                        drawLine(AvgBlue, Offset(x - slot * 0.1f, y), Offset(x + barW + slot * 0.1f, y), strokeWidth = 3.dp.toPx())
+                        val aw = slot * 0.18f
+                        ah = size.height * (avg[i] / top)
+                        val ax = i * slot + (slot - aw) / 2f
+                        drawRoundRect(PanelColor, Offset(ax - 1.5f, size.height - ah - 1.5f), Size(aw + 3f, ah + 1.5f), CornerRadius(5.dp.toPx()))
+                        drawRoundRect(
+                            AvgOrange.copy(alpha = if (selected) 1f else 0.85f),
+                            Offset(ax, size.height - ah), Size(aw, ah), CornerRadius(4.dp.toPx()),
+                        )
+                    }
+                    // Played time above the selected bar.
+                    if (selected && i <= w.today) {
+                        val label = measurer.measure(fmtDur(w.dayMs[i]), valueStyle)
+                        val y = (size.height - maxOf(h, ah) - label.size.height - 4.dp.toPx()).coerceAtLeast(0f)
+                        drawText(label, topLeft = Offset(i * slot + (slot - label.size.width) / 2f, y))
                     }
                 }
             }
-            Row(Modifier.fillMaxWidth().padding(top = 2.dp)) {
-                for (i in 0 until 7) Text(
-                    fmtWeekday(w.dayStarts[i]), Modifier.weight(1f), fontSize = 10.sp, textAlign = TextAlign.Center,
-                    color = if (i == sel) MaterialTheme.colorScheme.onSurface else dim,
-                    fontWeight = if (i == w.today) FontWeight.Bold else FontWeight.Normal,
-                )
+            Row(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                for (i in 0 until 7) Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    val selected = i == sel
+                    Text(
+                        fmtWeekday(w.dayStarts[i]), fontSize = 11.sp,
+                        color = if (selected) Color.Black else dim,
+                        fontWeight = if (selected || i == w.today) FontWeight.Bold else FontWeight.Normal,
+                        modifier = if (selected)
+                            Modifier.background(Color.White, RoundedCornerShape(9.dp)).padding(horizontal = 7.dp, vertical = 1.dp)
+                        else Modifier,
+                    )
+                }
             }
         }
     }
@@ -157,41 +223,73 @@ fun WeekBars(w: WeekStats) {
         }
     }
     // Breakdown for the tapped day.
-    Spacer(Modifier.height(6.dp))
-    Text(
-        fmtLongDay(w.dayStarts[sel]) + (if (sel == w.today) " (today)" else ""),
-        style = MaterialTheme.typography.bodyMedium,
-    )
-    if (sel > w.today) Stat("Played", "not yet")
-    else {
-        Stat("Played that day", fmtDur(w.dayMs[sel]))
-        Stat("Sessions that day", w.daySessions[sel].toString())
-    }
+    Spacer(Modifier.height(14.dp))
     val dayName = fmtFullWeekday(w.dayStarts[sel])
-    if (w.usualStart[sel] >= 0) {
-        val n = w.usualCount[sel]
-        Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), Arrangement.SpaceBetween) {
-            Text("Usually on ${dayName}s")
+    Column(
+        Modifier.fillMaxWidth().background(DetailBg, RoundedCornerShape(10.dp))
+            .border(1.dp, DetailLine, RoundedCornerShape(10.dp)).padding(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        Text(
+            fmtLongDay(w.dayStarts[sel]) + (if (sel == w.today) " · today" else ""),
+            style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold,
+        )
+        Spacer(Modifier.height(4.dp))
+        if (sel > w.today) DetailRow("Played", "not yet")
+        else {
+            DetailRow("Played", fmtDur(w.dayMs[sel]))
+            DetailRow("Sessions", w.daySessions[sel].toString())
+        }
+        if (avg != null) {
+            val n = w.avgCounts[sel]
+            Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), Arrangement.SpaceBetween) {
+                Text("$dayName average", color = dim)
+                Row {
+                    Text(fmtDur(avg[sel]), color = AvgOrange, fontWeight = FontWeight.SemiBold)
+                    Text(" · $n ${if (n == 1) "day" else "days"}", color = dim)
+                }
+            }
+            // Played vs usual for this weekday.
+            if (sel <= w.today && avg[sel] > 0) {
+                val ratio = (w.dayMs[sel].toFloat() / avg[sel]).coerceIn(0f, 1f)
+                Spacer(Modifier.height(6.dp))
+                Box(Modifier.fillMaxWidth().height(12.dp)) {
+                    Box(Modifier.fillMaxWidth().height(6.dp).align(Alignment.CenterStart).background(DetailLine, RoundedCornerShape(3.dp)))
+                    Box(Modifier.fillMaxWidth(ratio).height(6.dp).align(Alignment.CenterStart).background(Color.White, RoundedCornerShape(3.dp)))
+                    Box(Modifier.width(2.dp).height(12.dp).align(Alignment.CenterEnd).background(AvgOrange))
+                }
+                val diff = w.dayMs[sel] - avg[sel]
+                Text(
+                    when {
+                        kotlin.math.abs(diff) < 60_000L -> "Right on a usual $dayName"
+                        diff < 0 -> "${fmtDur(-diff)} below a usual $dayName"
+                        else -> "${fmtDur(diff)} above a usual $dayName"
+                    },
+                    style = MaterialTheme.typography.bodySmall, color = dim, modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+        } else {
             Text(
-                TimeFmt.clock(w.usualStart[sel]) + "–" + TimeFmt.clock(w.usualStart[sel] + w.usualLen[sel]),
-                color = UsualAmber,
+                "Weekday averages show after $AVG_MIN_DAYS days of data (${w.daysCollected} so far).",
+                style = MaterialTheme.typography.bodySmall, color = dim,
             )
         }
-        Text(
-            "Based on $n $dayName ${if (n == 1) "session" else "sessions"}. Sessions under 10 minutes are left out.",
-            style = MaterialTheme.typography.bodySmall, color = dim,
-        )
-    } else {
-        Text("No $dayName sessions of 10 minutes or more yet.", style = MaterialTheme.typography.bodySmall, color = dim)
-    }
-    if (avg != null) {
-        val n = w.avgCounts[sel]
-        Stat("Average on a $dayName", fmtDur(avg[sel]) + " (${n} ${if (n == 1) "day" else "days"})")
-    } else {
-        Text(
-            "Weekday averages show after $AVG_MIN_DAYS days of data (${w.daysCollected} so far).",
-            style = MaterialTheme.typography.bodySmall, color = dim,
-        )
+        if (w.usualStart[sel] >= 0) {
+            val n = w.usualCount[sel]
+            Row(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 2.dp), Arrangement.SpaceBetween) {
+                Text("Usually on ${dayName}s", color = dim)
+                Text(
+                    TimeFmt.clock(w.usualStart[sel]) + "–" + TimeFmt.clock(w.usualStart[sel] + w.usualLen[sel]),
+                    color = UsualAmber, fontWeight = FontWeight.SemiBold,
+                )
+            }
+            Text(
+                "Based on $n $dayName ${if (n == 1) "session" else "sessions"}. Sessions under 10 minutes are left out.",
+                style = MaterialTheme.typography.bodySmall, color = dim,
+            )
+        } else {
+            Text("No $dayName sessions of 10 minutes or more yet.", style = MaterialTheme.typography.bodySmall, color = dim,
+                modifier = Modifier.padding(top = 6.dp))
+        }
     }
 }
 

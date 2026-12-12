@@ -46,7 +46,7 @@ class WeekStats(
 /** Sessions shorter than this are left out of the usual time online. */
 const val USUAL_MIN_MS = 10 * 60_000L
 
-/** The blue weekday average shows once this many full days of data exist for a member. */
+/** The orange weekday average shows once this many full days of data exist for a member. */
 const val AVG_MIN_DAYS = 14
 
 class History(val since: Long?, val sessionCount: Int, val members: List<MemberStats>)
