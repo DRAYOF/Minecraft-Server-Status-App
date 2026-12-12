@@ -99,24 +99,27 @@ fun WeekBars(w: WeekStats) {
     val measurer = rememberTextMeasurer()
     val valueStyle = TextStyle(color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
     val chartH = 120.dp
+    val headroom = 20.dp // clear space above the tallest bar so its time label never overlaps it
     Row {
         // Hour labels, one per gridline.
-        Box(Modifier.width(26.dp).height(chartH)) {
+        Box(Modifier.width(26.dp).height(chartH + headroom)) {
             for (h in 0..topH.toInt()) Text(
                 if (h == 0) "0" else "${h}h", fontSize = 10.sp, color = dim,
-                modifier = Modifier.offset(y = chartH * (1f - h / topH.toFloat()) - 6.dp),
+                modifier = Modifier.offset(y = headroom + chartH * (1f - h / topH.toFloat()) - 6.dp),
             )
         }
         Column(Modifier.weight(1f)) {
             Canvas(
-                Modifier.fillMaxWidth().height(chartH).pointerInput(w) {
+                Modifier.fillMaxWidth().height(chartH + headroom).pointerInput(w) {
                     detectTapGestures { o -> sel = (o.x / (size.width / 7f)).toInt().coerceIn(0, 6) }
                 }
             ) {
                 val slot = size.width / 7f
+                val head = headroom.toPx()
+                val plotH = size.height - head // bars and gridlines use only the area below the headroom
                 val dash = PathEffect.dashPathEffect(floatArrayOf(6f, 6f))
                 for (h in 1..topH.toInt()) {
-                    val y = size.height * (1f - h / topH.toFloat())
+                    val y = head + plotH * (1f - h / topH.toFloat())
                     drawLine(GridColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f, pathEffect = dash)
                 }
                 drawLine(AxisColor, Offset(0f, size.height), Offset(size.width, size.height), strokeWidth = 1.5f)
@@ -129,7 +132,7 @@ fun WeekBars(w: WeekStats) {
                     val selected = i == sel
                     val barW = slot * 0.6f
                     val x = i * slot + (slot - barW) / 2f
-                    val h = size.height * (w.dayMs[i] / top)
+                    val h = plotH * (w.dayMs[i] / top)
                     if (w.dayMs[i] > 0)
                         drawRoundRect(
                             if (selected) Color.White else Color.White.copy(alpha = 0.42f),
@@ -141,7 +144,7 @@ fun WeekBars(w: WeekStats) {
                     var ah = 0f
                     if (avg != null && avg[i] > 0) {
                         val aw = slot * 0.18f
-                        ah = size.height * (avg[i] / top)
+                        ah = plotH * (avg[i] / top)
                         val ax = i * slot + (slot - aw) / 2f
                         drawRoundRect(PanelColor, Offset(ax - 1.5f, size.height - ah - 1.5f), Size(aw + 3f, ah + 1.5f), CornerRadius(5.dp.toPx()))
                         drawRoundRect(
