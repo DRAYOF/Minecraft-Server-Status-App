@@ -179,8 +179,11 @@ export class Tracker extends DurableObject {
       "INSERT INTO chat_game(k, seen, server, player) VALUES(1,?,?,?) " +
       "ON CONFLICT(k) DO UPDATE SET seen=excluded.seen, server=excluded.server, player=excluded.player",
       now, server, player);
-    if (lines.length) this.sql.exec(
-      "DELETE FROM chat WHERE id <= (SELECT id FROM chat ORDER BY id DESC LIMIT 1 OFFSET ?)", CHAT_KEEP);
+    // Trim to the newest CHAT_KEEP lines by message number: reads only the rows it deletes, not all 500.
+    if (lines.length) {
+      const top = this.sql.exec("SELECT MAX(id) AS m FROM chat").one().m || 0;
+      if (top > CHAT_KEEP) this.sql.exec("DELETE FROM chat WHERE id <= ?", top - CHAT_KEEP);
+    }
     return { ok: true };
   }
 
