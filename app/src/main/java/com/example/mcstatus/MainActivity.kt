@@ -120,7 +120,7 @@ fun Panel(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> 
         shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = PanelColor),
         border = BorderStroke(1.dp, LineColor),
-    ) { Column(Modifier.padding(16.dp), content = content) }
+    ) { Column(Modifier.padding(horizontal = 20.dp, vertical = 18.dp), content = content) }
 }
 
 @Composable
@@ -262,7 +262,7 @@ fun App() {
         if (showSettings) showSettings = false else selectedId = null
     }
 
-    Column(Modifier.fillMaxSize().statusBarsPadding().padding(16.dp)) {
+    Column(Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = 18.dp, vertical = 16.dp)) {
         if (showSettings) {
             SettingsScreen { showSettings = false }
         } else if (showChat) {
@@ -284,7 +284,7 @@ fun App() {
                 TextButton(onClick = { showChat = true }) { Text("Chat") }
             }
             if (servers.isEmpty()) Text("No servers yet.", color = Dim)
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 items(servers, key = { it.id }) { sv ->
                     ServerRow(sv, statuses[sv.id], { selectedId = sv.id }, { requestNotify(sv.id, it) })
                 }
@@ -319,7 +319,7 @@ fun App() {
             }
             when (st) {
                 is UiState.Ok -> Result(st.s, hist, historyBlock)
-                is UiState.Err -> LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                is UiState.Err -> LazyColumn(verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     item { Text("Can't reach server: ${st.msg}", color = Dim) }
                     historyBlock()
                 }
@@ -464,7 +464,7 @@ fun Stat(k: String, v: String) = InfoRow(k, androidx.compose.ui.text.AnnotatedSt
  * too, so the two never touch or overlap.
  */
 @Composable
-fun InfoRow(k: String, v: androidx.compose.ui.text.AnnotatedString, vertical: androidx.compose.ui.unit.Dp = 2.dp) =
+fun InfoRow(k: String, v: androidx.compose.ui.text.AnnotatedString, vertical: androidx.compose.ui.unit.Dp = 4.dp) =
     BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = vertical)) {
         val maxValue = maxWidth * 0.6f
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
@@ -475,7 +475,7 @@ fun InfoRow(k: String, v: androidx.compose.ui.text.AnnotatedString, vertical: an
 
 @Composable
 fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> Unit = {}) {
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item {
             Panel {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -549,7 +549,7 @@ fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> 
 
 @Composable
 fun ToggleRow(title: String, sub: String?, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(title)
             if (sub != null) Text(sub, style = MaterialTheme.typography.bodySmall, color = Dim)
@@ -639,7 +639,7 @@ fun SettingsScreen(onBack: () -> Unit) {
         )
     }
 
-    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("‹ Back") }
         }
@@ -713,7 +713,7 @@ fun SettingsScreen(onBack: () -> Unit) {
         Panel {
             Text("Background checks", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(12.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(15 to "15s", 30 to "30s", 60 to "1m", 300 to "5m", 900 to "15m").forEach { (sec, label) ->
                     val m = Modifier.weight(1f)
                     if (cfg.intervalSec == sec) {
@@ -870,7 +870,7 @@ fun SettingsScreen(onBack: () -> Unit) {
 
 @Composable
 fun ChoiceRow(options: List<Pair<Int, String>>, selected: Int, onPick: (Int) -> Unit) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         options.forEach { (value, label) ->
             val m = Modifier.weight(1f)
             if (selected == value) {

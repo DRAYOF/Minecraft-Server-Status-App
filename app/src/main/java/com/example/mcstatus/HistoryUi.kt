@@ -85,7 +85,7 @@ private fun LegendChip(color: Color, swatchW: androidx.compose.ui.unit.Dp, label
 }
 
 @Composable
-private fun DetailRow(k: String, v: String) = InfoRow(k, AnnotatedString(v), vertical = 3.dp)
+private fun DetailRow(k: String, v: String) = InfoRow(k, AnnotatedString(v), vertical = 5.dp)
 private val UsualAmber = Color(0xFFFFB300)
 
 /**
@@ -265,7 +265,7 @@ fun WeekBars(w: WeekStats) {
                     withStyle(SpanStyle(color = AvgOrange, fontWeight = FontWeight.SemiBold)) { append(fmtDur(avg[sel])) }
                     withStyle(SpanStyle(color = dim)) { append(" · $n ${if (n == 1) "day" else "days"}") }
                 },
-                vertical = 3.dp,
+                vertical = 5.dp,
             )
             // Played vs usual for this weekday.
             if (sel <= w.today && avg[sel] > 0) {
@@ -301,7 +301,7 @@ fun WeekBars(w: WeekStats) {
                         append(TimeFmt.clock(w.usualStart[sel]) + "–" + TimeFmt.clock(w.usualStart[sel] + w.usualLen[sel]))
                     }
                 },
-                vertical = 2.dp,
+                vertical = 4.dp,
             )
         } else {
             Text("No usual time yet", style = MaterialTheme.typography.bodySmall, color = dim,
@@ -354,7 +354,7 @@ fun MemberCard(m: MemberStats, onlineNow: Boolean, onMerge: () -> Unit, onSplit:
             Column {
                 if (m.usernames.size > 1 || m.usernames.firstOrNull() != m.name)
                     Text("Usernames: " + m.usernames.joinToString(", "), style = MaterialTheme.typography.bodySmall, color = dim)
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(12.dp))
                 // What happened per day comes first, then the overall numbers.
                 val w = m.week
                 val todaySessions = w.daySessions[w.today]
@@ -362,9 +362,9 @@ fun MemberCard(m: MemberStats, onlineNow: Boolean, onMerge: () -> Unit, onSplit:
                 val weekMs = w.dayMs.sum()
                 val weekSessions = w.daySessions.sum()
                 Stat("This week", "${fmtDur(weekMs)} · $weekSessions ${if (weekSessions == 1) "session" else "sessions"}")
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(16.dp))
                 WeekBars(w)
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(16.dp))
                 Text("All time", style = MaterialTheme.typography.labelLarge)
                 Stat("Total time", fmtDur(m.totalMs))
                 Stat("Sessions", m.sessions.toString())
