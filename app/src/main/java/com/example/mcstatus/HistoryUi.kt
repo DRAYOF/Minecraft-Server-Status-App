@@ -322,27 +322,18 @@ fun MemberCard(m: MemberStats, onlineNow: Boolean, onMerge: () -> Unit, onSplit:
                 .clip(RoundedCornerShape(8.dp))
                 .clickable { expanded = !expanded },
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            // Header: name, Online now tag and arrow only, with room around the tag.
+            Row(Modifier.heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    m.name, Modifier.weight(1f).padding(end = 8.dp), style = MaterialTheme.typography.titleMedium,
+                    m.name, Modifier.weight(1f).padding(end = 12.dp), style = MaterialTheme.typography.titleMedium,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
                 if (onlineNow) OnlinePill()
                 Text(
-                    "▾", Modifier.padding(start = 10.dp).rotate(chevron),
+                    "▾", Modifier.padding(start = 14.dp).rotate(chevron),
                     color = dim, fontSize = 16.sp,
                 )
             }
-            Text(
-                when {
-                    // The live check and the recorded session agree: show how long they've been on.
-                    onlineNow && m.online -> "Here since ${fmtWhen(m.lastStart)} (${fmtDur(m.lastEnd - m.lastStart)} so far)"
-                    // Seen by the live check but not recorded yet (recording off, or the next check will add it).
-                    onlineNow -> "Online now · previous visit ended ${fmtWhen(m.lastEnd)}"
-                    else -> "Last seen ${fmtWhen(m.lastEnd)} · stayed ${fmtDur(m.lastEnd - m.lastStart)}"
-                },
-                style = MaterialTheme.typography.bodySmall, color = dim,
-            )
         }
         AnimatedVisibility(
             visible = expanded,
@@ -351,10 +342,21 @@ fun MemberCard(m: MemberStats, onlineNow: Boolean, onMerge: () -> Unit, onSplit:
             exit = shrinkVertically(tween(CARD_ANIM_MS - 40, easing = FastOutSlowInEasing), shrinkTowards = Alignment.Top) +
                 fadeOut(tween(CARD_ANIM_MS - 80)),
         ) {
-            Column {
+            Column(Modifier.padding(top = 12.dp)) {
+                Text(
+                    when {
+                        // The live check and the recorded session agree: show how long they've been on.
+                        onlineNow && m.online -> "Here since ${fmtWhen(m.lastStart)} (${fmtDur(m.lastEnd - m.lastStart)} so far)"
+                        // Seen by the live check but not recorded yet (recording off, or the next check will add it).
+                        onlineNow -> "Previous visit ended ${fmtWhen(m.lastEnd)}"
+                        else -> "Last seen ${fmtWhen(m.lastEnd)} · stayed ${fmtDur(m.lastEnd - m.lastStart)}"
+                    },
+                    style = MaterialTheme.typography.bodySmall, color = dim,
+                )
                 if (m.usernames.size > 1 || m.usernames.firstOrNull() != m.name)
-                    Text("Usernames: " + m.usernames.joinToString(", "), style = MaterialTheme.typography.bodySmall, color = dim)
-                Spacer(Modifier.height(12.dp))
+                    Text("Usernames: " + m.usernames.joinToString(", "), Modifier.padding(top = 4.dp),
+                        style = MaterialTheme.typography.bodySmall, color = dim)
+                Spacer(Modifier.height(14.dp))
                 // What happened per day comes first, then the overall numbers.
                 val w = m.week
                 val todaySessions = w.daySessions[w.today]
