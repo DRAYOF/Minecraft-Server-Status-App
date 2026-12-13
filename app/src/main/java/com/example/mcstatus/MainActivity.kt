@@ -283,7 +283,7 @@ fun App() {
                 TextButton(onClick = { showSettings = true }) { Text("Settings") }
                 TextButton(onClick = { showChat = true }) { Text("Chat") }
             }
-            if (servers.isEmpty()) Text("No servers yet. Tap + Add to add one.", color = Dim)
+            if (servers.isEmpty()) Text("No servers yet.", color = Dim)
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(servers, key = { it.id }) { sv ->
                     ServerRow(sv, statuses[sv.id], { selectedId = sv.id }, { requestNotify(sv.id, it) })
@@ -342,7 +342,7 @@ fun App() {
                     onDismissRequest = { splitTarget = null },
                     containerColor = PanelColor, titleContentColor = White, textContentColor = White,
                     title = { Text("Split ${m.name}?") },
-                    text = { Text("Shows ${m.usernames.joinToString(", ")} as separate members again. No sessions are deleted.") },
+                    text = { Text("${m.usernames.joinToString(", ")} become separate members again.") },
                     confirmButton = {
                         Row {
                             TextButton(onClick = { splitTarget = null }) { Text("Cancel") }
@@ -361,7 +361,7 @@ fun App() {
                 onDismissRequest = { confirmClear = false },
                 containerColor = PanelColor, titleContentColor = White, textContentColor = White,
                 title = { Text("Clear history?") },
-                text = { Text("Deletes every recorded session for ${sel.name}. Merged members are kept. This can't be undone.") },
+                text = { Text("Deletes all sessions for ${sel.name}. Can't be undone.") },
                 confirmButton = {
                     Row {
                         TextButton(onClick = { confirmClear = false }) { Text("Cancel") }
@@ -442,7 +442,7 @@ fun ServerDialog(initial: Server?, onSave: (String, String) -> Unit, onDelete: (
             Column {
                 OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true)
                 Spacer(Modifier.height(8.dp))
-                OutlinedTextField(addr, { addr = it }, label = { Text("Address (host or host:port)") }, singleLine = true)
+                OutlinedTextField(addr, { addr = it }, label = { Text("Address") }, singleLine = true)
             }
         },
         confirmButton = {
@@ -536,7 +536,7 @@ fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> 
                 if (!s.fullPlayerList && s.online > 0) {
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "Only a sample is shown. Set enable-query=true in server.properties for the full list.",
+                        "Sample only (enable-query is off)",
                         style = MaterialTheme.typography.bodySmall, color = Dim,
                     )
                 }
@@ -548,11 +548,11 @@ fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> 
 
 
 @Composable
-fun ToggleRow(title: String, sub: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+fun ToggleRow(title: String, sub: String?, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(title)
-            Text(sub, style = MaterialTheme.typography.bodySmall, color = Dim)
+            if (sub != null) Text(sub, style = MaterialTheme.typography.bodySmall, color = Dim)
         }
         Spacer(Modifier.width(12.dp))
         Switch(checked = checked, onCheckedChange = onChange)
@@ -609,7 +609,7 @@ fun SettingsScreen(onBack: () -> Unit) {
             onDismissRequest = { pendingImport = null },
             containerColor = PanelColor, titleContentColor = White, textContentColor = White,
             title = { Text("Restore backup?") },
-            text = { Text("This replaces your current servers, settings and player history with the backup.") },
+            text = { Text("Replaces your servers, settings and history.") },
             confirmButton = {
                 Row {
                     TextButton(onClick = { pendingImport = null }) { Text("Cancel") }
@@ -647,30 +647,26 @@ fun SettingsScreen(onBack: () -> Unit) {
 
         Panel {
             Text("Notifications", style = MaterialTheme.typography.titleMedium)
-            Text(
-                "Choose which alerts the app sends for servers with Alerts on.",
-                style = MaterialTheme.typography.bodySmall, color = Dim,
-            )
             Spacer(Modifier.height(8.dp))
-            ToggleRow("Player joined", "When someone joins a server", cfg.notifyJoin) {
+            ToggleRow("Player joined", null, cfg.notifyJoin) {
                 set(cfg.copy(notifyJoin = it))
             }
-            ToggleRow("Player left", "When someone leaves a server", cfg.notifyLeave) {
+            ToggleRow("Player left", null, cfg.notifyLeave) {
                 set(cfg.copy(notifyLeave = it))
             }
             ToggleRow(
                 "Player count changed",
-                "For servers that hide player names, alert when the number online changes",
+                "For servers that hide names",
                 cfg.notifyCount,
             ) { set(cfg.copy(notifyCount = it)) }
             ToggleRow(
                 "Server offline / back online",
-                "When a server stops answering twice in a row (shut down or restarting), and when it answers again",
+                null,
                 cfg.notifyServer,
             ) { set(cfg.copy(notifyServer = it)) }
             ToggleRow(
                 "Quiet hours",
-                "Silence alerts during these hours. The app keeps checking servers and recording player history.",
+                "Silences alerts only",
                 cfg.quietOn,
             ) { set(cfg.copy(quietOn = it)) }
             if (cfg.quietOn) {
@@ -680,17 +676,11 @@ fun SettingsScreen(onBack: () -> Unit) {
             if (!cfg.notifyJoin && !cfg.notifyLeave && !cfg.notifyCount && !cfg.notifyServer) {
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "All alert types are off, so no alerts will be sent. Player history still records.",
+                    "All alerts off",
                     style = MaterialTheme.typography.bodySmall, color = Dim,
                 )
             }
             Spacer(Modifier.height(12.dp))
-            Text("Persistent notification")
-            Text(
-                "Android requires a small notification while the app watches in the background. It is silent, minimized and shows no server count. You can hide it completely below; the watcher keeps running.",
-                style = MaterialTheme.typography.bodySmall, color = Dim,
-            )
-            Spacer(Modifier.height(8.dp))
             OutlinedButton(onClick = {
                 runCatching {
                     ctx.startActivity(
@@ -705,13 +695,7 @@ fun SettingsScreen(onBack: () -> Unit) {
         }
 
         Panel {
-            Text("UI", style = MaterialTheme.typography.titleMedium)
-            Text(
-                "Units used across the app.",
-                style = MaterialTheme.typography.bodySmall, color = Dim,
-            )
-            Spacer(Modifier.height(12.dp))
-            Text("Time format")
+            Text("Time format", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(6.dp))
             ChoiceRow(listOf(1 to "24-hour (14:00)", 0 to "12-hour (2 PM)"), if (cfg.use24h) 1 else 0) {
                 set(cfg.copy(use24h = it == 1))
@@ -720,10 +704,6 @@ fun SettingsScreen(onBack: () -> Unit) {
 
         Panel {
             Text("App refresh", style = MaterialTheme.typography.titleMedium)
-            Text(
-                "How often the server list and details update while the app is open.",
-                style = MaterialTheme.typography.bodySmall, color = Dim,
-            )
             Spacer(Modifier.height(12.dp))
             ChoiceRow(listOf(5 to "5s", 10 to "10s", 30 to "30s", 60 to "1m"), cfg.uiRefreshSec) {
                 set(cfg.copy(uiRefreshSec = it))
@@ -731,11 +711,7 @@ fun SettingsScreen(onBack: () -> Unit) {
         }
 
         Panel {
-            Text("Background check interval", style = MaterialTheme.typography.titleMedium)
-            Text(
-                "How often the background watcher checks your servers. Longer means less battery use.",
-                style = MaterialTheme.typography.bodySmall, color = Dim,
-            )
+            Text("Background checks", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(12.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 listOf(15 to "15s", 30 to "30s", 60 to "1m", 300 to "5m", 900 to "15m").forEach { (sec, label) ->
@@ -755,29 +731,21 @@ fun SettingsScreen(onBack: () -> Unit) {
         Panel {
             Text("Save battery", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(8.dp))
-            ToggleRow("Unmetered networks only", "Skip checks on mobile data", cfg.wifiOnly) {
+            ToggleRow("Wi-Fi only", null, cfg.wifiOnly) {
                 set(cfg.copy(wifiOnly = it))
             }
             ToggleRow(
                 "Cloud only in Battery Saver",
                 if (Cloud.enabled(ctx))
-                    "While Battery Saver is on, the phone stops checking in the background and the Cloudflare tracker " +
-                        "records playtime instead. Join and leave alerts are paused until Battery Saver turns off. " +
-                        "Servers the tracker can't see (hidden names, more than ${Cloud.MAX_SERVERS}) aren't recorded meanwhile."
+                    "Phone checks and alerts pause; the tracker records"
                 else
-                    "Set up the Playtime tracker below to use this. Until then, Battery Saver makes background checks 4× less often.",
+                    "Needs the tracker below",
                 cfg.slowOnSaver,
             ) { set(cfg.copy(slowOnSaver = it)) }
         }
 
         Panel {
-            Text("Playtime tracker (Cloudflare)", style = MaterialTheme.typography.titleMedium)
-            Text(
-                "Optional. A free Cloudflare Worker checks your servers every minute, even when this phone is off " +
-                    "or the app was closed, so playtime stays complete. Set it up with the steps in the README, " +
-                    "then paste its address and token here. It watches servers that have history turned on (up to ${Cloud.MAX_SERVERS}).",
-                style = MaterialTheme.typography.bodySmall, color = Dim,
-            )
+            Text("Playtime tracker", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(12.dp))
             var cUrl by remember { mutableStateOf(Cloud.url(ctx)) }
             var cToken by remember { mutableStateOf(Cloud.token(ctx)) }
@@ -822,11 +790,6 @@ fun SettingsScreen(onBack: () -> Unit) {
 
         Panel {
             Text("Backup", style = MaterialTheme.typography.titleMedium)
-            Text(
-                "Save your servers, settings and player history to a file, or restore them. " +
-                    "Updates keep your data on their own; this is a safety net in case you ever need to reinstall.",
-                style = MaterialTheme.typography.bodySmall, color = Dim,
-            )
             Spacer(Modifier.height(12.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
@@ -847,8 +810,7 @@ fun SettingsScreen(onBack: () -> Unit) {
             Text("Background restrictions", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(4.dp))
             Text(
-                if (unrestricted) "Unrestricted: Android won't pause the watcher to save battery."
-                else "Android may pause the watcher to save battery, which can delay or stop alerts while the phone sleeps.",
+                if (unrestricted) "Unrestricted" else "Android may pause alerts while the phone sleeps",
                 style = MaterialTheme.typography.bodySmall, color = Dim,
             )
             Spacer(Modifier.height(12.dp))
@@ -869,8 +831,7 @@ fun SettingsScreen(onBack: () -> Unit) {
             if (Build.VERSION.SDK_INT >= 31) {
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    if (exact) "On-time checks: allowed. The phone wakes for each check during deep sleep."
-                    else "On-time checks: off. During deep sleep, checks may be spaced 10 to 15 minutes apart.",
+                    if (exact) "On-time checks: on" else "On-time checks: off",
                     style = MaterialTheme.typography.bodySmall, color = Dim,
                 )
                 if (!exact) {
@@ -898,17 +859,10 @@ fun SettingsScreen(onBack: () -> Unit) {
                     )
                 }
             }, modifier = Modifier.fillMaxWidth(), border = BorderStroke(1.dp, LineColor)) { Text("Open app settings") }
-            Spacer(Modifier.height(8.dp))
-            Text(
-                oemBatteryTip()
-                    ?: "On Samsung, Xiaomi, OnePlus and similar phones, also set this app's battery option to Unrestricted in app settings.",
-                style = MaterialTheme.typography.bodySmall, color = Dim,
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                "Don't swipe MC Status away in Recents. More phone-specific steps: dontkillmyapp.com",
-                style = MaterialTheme.typography.bodySmall, color = Dim,
-            )
+            oemBatteryTip()?.let {
+                Spacer(Modifier.height(8.dp))
+                Text(it, style = MaterialTheme.typography.bodySmall, color = Dim)
+            }
         }
     }
 }

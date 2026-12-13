@@ -288,12 +288,11 @@ fun WeekBars(w: WeekStats) {
             }
         } else {
             Text(
-                "Weekday averages show after $AVG_MIN_DAYS days of data (${w.daysCollected} so far).",
+                (AVG_MIN_DAYS - w.daysCollected).let { "Averages in $it ${if (it == 1) "day" else "days"}" },
                 style = MaterialTheme.typography.bodySmall, color = dim,
             )
         }
         if (w.usualStart[sel] >= 0) {
-            val n = w.usualCount[sel]
             Spacer(Modifier.height(4.dp))
             InfoRow(
                 "Usually on ${dayName}s",
@@ -304,12 +303,8 @@ fun WeekBars(w: WeekStats) {
                 },
                 vertical = 2.dp,
             )
-            Text(
-                "Based on $n $dayName ${if (n == 1) "session" else "sessions"}. Sessions under 10 minutes are left out.",
-                style = MaterialTheme.typography.bodySmall, color = dim,
-            )
         } else {
-            Text("No $dayName sessions of 10 minutes or more yet.", style = MaterialTheme.typography.bodySmall, color = dim,
+            Text("No usual time yet", style = MaterialTheme.typography.bodySmall, color = dim,
                 modifier = Modifier.padding(top = 6.dp))
         }
     }
@@ -414,16 +409,10 @@ fun MergeDialog(
         title = { Text("Merge with ${base.name}") },
         text = {
             Column {
-                Text(
-                    "Tick the usernames that belong to the same person. Their playtime is combined, " +
-                        "and time when two of them were online together counts once.",
-                    style = MaterialTheme.typography.bodySmall, color = dim,
-                )
-                Spacer(Modifier.height(8.dp))
                 OutlinedTextField(name, { name = it }, label = { Text("Member name") }, singleLine = true)
                 if (error != null) Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 Spacer(Modifier.height(8.dp))
-                if (others.isEmpty()) Text("No other members recorded yet.", color = dim)
+                if (others.isEmpty()) Text("No other members.", color = dim)
                 Column(Modifier.heightIn(max = 280.dp).verticalScroll(rememberScrollState())) {
                     for (o in others) {
                         val on = o.name in picked
@@ -481,25 +470,17 @@ fun LazyListScope.historyItems(
                             if (since != null && hist != null)
                                 "Since ${fmtDay(since)} · ${hist.members.size} members · ${hist.sessionCount} sessions" +
                                     (if (onlineCount > 0) " · $onlineCount online now" else "")
-                            else if (recording) "Waiting for the first player to be seen…"
+                            else if (recording) "No players seen yet"
                             else "",
                         style = MaterialTheme.typography.bodySmall, color = dim,
                     )
                 }
                 Switch(checked = recording, onCheckedChange = onRecord)
             }
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "Times are measured at each check, so lengths are accurate to about your check interval. " +
-                    "Tap a player to see their stats. " +
-                    "Use Merge to combine usernames that belong to the same person; switching between them counts as one session.",
-                style = MaterialTheme.typography.bodySmall, color = dim,
-            )
             if (recording && status != null && !status.fullPlayerList && status.online > status.players.size) {
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "This server only shares a sample of player names, so history will be incomplete. " +
-                        "Set enable-query=true in server.properties for full tracking.",
+                    "Incomplete: server shares only some names",
                     style = MaterialTheme.typography.bodySmall, color = dim,
                 )
             }
