@@ -15,6 +15,9 @@ import java.net.URLEncoder
  * URL and token live in the "mc" prefs (so they are in backups). Sync status lives in "cloud" prefs,
  * so writing it doesn't wake the background watcher (which listens to "mc").
  */
+/** Requests the tracker counted today (UTC day) against the free daily limit. */
+data class CloudUsage(val today: Int, val yesterday: Int, val limit: Int, val resetsAt: Long)
+
 object Cloud {
     const val MAX_SERVERS = 6
     @Volatile private var lastTry = 0L
@@ -40,6 +43,12 @@ object Cloud {
         ctx.getSharedPreferences("mc", 0).edit()
             .putString("cloud_url", u).putString("cloud_token", token.trim()).apply()
     }
+
+    /** Today's Cloudflare usage, or null if the tracker can't be reached. */
+    fun usage(ctx: Context): CloudUsage? = runCatching {
+        val r = JSONObject(call("GET", "${url(ctx)}/api/usage", token(ctx), null))
+        CloudUsage(r.optInt("today"), r.optInt("yesterday"), r.optInt("limit", 100_000), r.optLong("resetsAt"))
+    }.getOrNull()
 
     fun status(ctx: Context): String = ctx.getSharedPreferences("cloud", 0).getString("status", "") ?: ""
     private fun setStatus(ctx: Context, s: String) =

@@ -667,6 +667,13 @@ fun SettingsScreen(onBack: () -> Unit) {
         }
         Text("SETTINGS", style = MaterialTheme.typography.titleMedium, letterSpacing = 3.sp)
 
+        if (cloudOn) {
+            val usage by produceState<Pair<Boolean, CloudUsage?>>(false to null, cloudOn) {
+                value = true to withContext(Dispatchers.IO) { Cloud.usage(ctx) }
+            }
+            UsagePanel(usage.second, loaded = usage.first)
+        }
+
         Panel {
             Text("Notifications", style = MaterialTheme.typography.titleMedium)
             ToggleRow("Player joined", null, cfg.notifyJoin) {
@@ -897,6 +904,39 @@ fun SettingsScreen(onBack: () -> Unit) {
     }
 }
 
+
+/** Today's Cloudflare requests against the free daily limit (counted by the tracker itself). */
+@Composable
+fun UsagePanel(u: CloudUsage?, loaded: Boolean) {
+    Panel {
+        val pct = if (u == null || u.limit <= 0) 0 else (u.today * 100L / u.limit).toInt()
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("Cloudflare today", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            if (u != null) Text("$pct%", color = Dim)
+        }
+        Spacer(Modifier.height(Gap.Block))
+        if (u != null) UsageBody(u, pct)
+        else Text(if (loaded) "Not available. Re-run Deploy playtime tracker." else "Loading…", color = Dim)
+    }
+}
+
+@Composable
+private fun UsageBody(u: CloudUsage, pct: Int) {
+    Column {
+        Text("${"%,d".format(u.today)} / ${"%,d".format(u.limit)}")
+        Spacer(Modifier.height(Gap.Item))
+        Box(Modifier.fillMaxWidth().height(8.dp).background(Color(0xFF262626), RoundedCornerShape(4.dp))) {
+            Box(
+                Modifier.fillMaxWidth((u.today.toFloat() / u.limit).coerceIn(0f, 1f)).height(8.dp)
+                    .background(if (pct >= 80) Color(0xFFFF8A3D) else White, RoundedCornerShape(4.dp))
+            )
+        }
+        val c = java.util.Calendar.getInstance().apply { timeInMillis = u.resetsAt }
+        val reset = TimeFmt.clock(c.get(java.util.Calendar.HOUR_OF_DAY) * 60 + c.get(java.util.Calendar.MINUTE))
+        Text("Resets $reset · Yesterday ${"%,d".format(u.yesterday)}", Modifier.padding(top = Gap.Item),
+            style = MaterialTheme.typography.bodySmall, color = Dim)
+    }
+}
 
 @Composable
 fun ChoiceRow(options: List<Pair<Int, String>>, selected: Int, onPick: (Int) -> Unit) {
