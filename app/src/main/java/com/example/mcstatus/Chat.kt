@@ -102,7 +102,7 @@ fun ChatScreen(onBack: () -> Unit) {
         }
         Text("Game chat", style = MaterialTheme.typography.headlineMedium)
         game?.server?.let { Text(it, color = ChatDim) }
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(Gap.Card))
 
         Panel {
             val g = game
@@ -120,17 +120,15 @@ fun ChatScreen(onBack: () -> Unit) {
                 Text(title, Modifier.weight(1f))
                 if (right.isNotEmpty()) Text(right, color = ChatDim, fontSize = 13.sp)
             }
-            Text(
-                when {
-                    !setUp -> "Set up the Playtime tracker in Settings first. The chat mod uses the same address and token."
+            val hint = when {
+                    !setUp -> "Set up the tracker in Settings."
                     error != null -> error!!
-                    g == null -> "Install the MC Status Chat Bridge mod in Minecraft and put the tracker address and token in config/mcstatus-chat.json."
-                    else -> "Chat only arrives while Minecraft is open on your PC and you are in the server."
-                },
-                color = ChatDim, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp),
-            )
+                    g == null -> "Install the chat mod on your PC."
+                    else -> null
+                }
+            if (hint != null) Text(hint, color = ChatDim, fontSize = 13.sp, modifier = Modifier.padding(top = Gap.Line))
         }
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(Gap.Card))
 
         if (lines.isEmpty()) {
             if (setUp && loaded && error == null) Text("No chat yet.", color = ChatDim)
@@ -147,8 +145,6 @@ fun ChatScreen(onBack: () -> Unit) {
                 }
             }
         }
-        Spacer(Modifier.height(10.dp))
-        Text("Read-only for now. Replying from the app comes later.", color = ChatFaint, fontSize = 13.sp)
     }
 }
 
