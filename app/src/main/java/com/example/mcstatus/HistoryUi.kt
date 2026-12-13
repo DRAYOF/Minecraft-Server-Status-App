@@ -305,7 +305,7 @@ fun WeekBars(w: WeekStats) {
 }
 
 @Composable
-fun MemberCard(m: MemberStats, onMerge: () -> Unit, onSplit: () -> Unit) {
+fun MemberCard(m: MemberStats, onlineNow: Boolean, onMerge: () -> Unit, onSplit: () -> Unit) {
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
     Panel {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -313,13 +313,18 @@ fun MemberCard(m: MemberStats, onMerge: () -> Unit, onSplit: () -> Unit) {
                 m.name, Modifier.weight(1f).padding(end = 8.dp), style = MaterialTheme.typography.titleMedium,
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
-            if (m.online) Text("● online now", style = MaterialTheme.typography.bodySmall, maxLines = 1)
+            if (onlineNow) OnlinePill()
         }
         if (m.usernames.size > 1 || m.usernames.firstOrNull() != m.name)
             Text("Usernames: " + m.usernames.joinToString(", "), style = MaterialTheme.typography.bodySmall, color = dim)
         Text(
-            if (m.online) "Here since ${fmtWhen(m.lastStart)} (${fmtDur(m.lastEnd - m.lastStart)} so far)"
-            else "Last seen ${fmtWhen(m.lastEnd)} · stayed ${fmtDur(m.lastEnd - m.lastStart)}",
+            when {
+                // The live check and the recorded session agree: show how long they've been on.
+                onlineNow && m.online -> "Here since ${fmtWhen(m.lastStart)} (${fmtDur(m.lastEnd - m.lastStart)} so far)"
+                // Seen by the live check but not recorded yet (recording off, or the next check will add it).
+                onlineNow -> "Online now · previous visit ended ${fmtWhen(m.lastEnd)}"
+                else -> "Last seen ${fmtWhen(m.lastEnd)} · stayed ${fmtDur(m.lastEnd - m.lastStart)}"
+            },
             style = MaterialTheme.typography.bodySmall, color = dim,
         )
         Spacer(Modifier.height(8.dp))
@@ -415,12 +420,18 @@ fun MergeDialog(
 fun LazyListScope.historyItems(
     hist: History?,
     recording: Boolean,
-    status: ServerStatus?,
+    live: UiState?,
     onRecord: (Boolean) -> Unit,
     onClear: () -> Unit,
     onMerge: (MemberStats) -> Unit,
     onSplit: (MemberStats) -> Unit,
 ) {
+    val status = (live as? UiState.Ok)?.s
+    // One source of truth for "online now": the same live check the header uses. Online members first.
+    val members = hist?.members.orEmpty()
+        .map { it to isOnlineNow(it, live) }
+        .sortedWith(compareByDescending<Pair<MemberStats, Boolean>> { it.second }.thenByDescending { it.first.lastEnd })
+    val onlineCount = members.count { it.second }
     item {
         Panel {
             val dim = MaterialTheme.colorScheme.onSurfaceVariant
@@ -431,7 +442,8 @@ fun LazyListScope.historyItems(
                     Text(
                         (if (!recording) "Recording is off. " else "") +
                             if (since != null && hist != null)
-                                "Since ${fmtDay(since)} · ${hist.members.size} members · ${hist.sessionCount} sessions"
+                                "Since ${fmtDay(since)} · ${hist.members.size} members · ${hist.sessionCount} sessions" +
+                                    (if (onlineCount > 0) " · $onlineCount online now" else "")
                             else if (recording) "Waiting for the first player to be seen…"
                             else "",
                         style = MaterialTheme.typography.bodySmall, color = dim,
@@ -463,5 +475,39 @@ fun LazyListScope.historyItems(
             }
         }
     }
-    if (hist != null) items(hist.members, key = { "m:" + it.name }) { MemberCard(it, { onMerge(it) }, { onSplit(it) }) }
+    items(members, key = { "m:" + it.first.name }) { (m, on) -> MemberCard(m, on, { onMerge(m) }, { onSplit(m) }) }
+}
+
+/**
+ * Whether a member is online right now, decided by the latest live check of the server (the same one
+ * the header shows), so the header and the player cards can never disagree. Recorded sessions (phone
+ * or cloud tracker) can lag by a few minutes after someone leaves, so they are only used when the
+ * live check can't tell: before the first check, or when the server hides some player names.
+ */
+fun isOnlineNow(m: MemberStats, live: UiState?): Boolean = when (live) {
+    null -> m.online
+    is UiState.Err -> false // server not answering: nobody is shown as online
+    is UiState.Ok -> {
+        val s = live.s
+        when {
+            m.usernames.any { u -> s.players.any { it.equals(u, ignoreCase = true) } } -> true
+            s.online == 0 -> false
+            s.fullPlayerList || s.players.size >= s.online -> false // full list and they're not on it
+            else -> m.online // only a sample of names: trust the recorded session
+        }
+    }
+}
+
+/** Small green "Online now" tag. */
+@Composable
+fun OnlinePill() {
+    Row(
+        Modifier.background(OnlineGreen.copy(alpha = 0.14f), RoundedCornerShape(10.dp))
+            .border(1.dp, OnlineGreen.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+            .padding(horizontal = 8.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(6.dp).background(OnlineGreen, RoundedCornerShape(3.dp)))
+        Text(" Online now", fontSize = 11.sp, color = OnlineGreen, maxLines = 1)
+    }
 }

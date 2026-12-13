@@ -22,6 +22,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
@@ -45,6 +46,8 @@ private val White = Color(0xFFFFFFFF)
 internal val PanelColor = Color(0xFF111111)
 private val LineColor = Color(0xFF2E2E2E)
 private val Dim = Color(0xFF9A9A9A)
+/** The one accent for "someone is online", used by the server list, the header and the player cards. */
+internal val OnlineGreen = Color(0xFF3DDC84)
 
 private val BwScheme = darkColorScheme(
     primary = White, onPrimary = Black,
@@ -309,13 +312,13 @@ fun App() {
             var splitTarget by remember(sel.id) { mutableStateOf<MemberStats?>(null) }
             val historyBlock: LazyListScope.() -> Unit = {
                 historyItems(
-                    hist, sel.record, (st as? UiState.Ok)?.s, { on -> setRecord(sel.id, on) }, { confirmClear = true },
+                    hist, sel.record, st, { on -> setRecord(sel.id, on) }, { confirmClear = true },
                     onMerge = { mergeError = null; mergeBase = it },
                     onSplit = { splitTarget = it },
                 )
             }
             when (st) {
-                is UiState.Ok -> Result(st.s, historyBlock)
+                is UiState.Ok -> Result(st.s, hist, historyBlock)
                 is UiState.Err -> LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     item { Text("Can't reach server: ${st.msg}", color = Dim) }
                     historyBlock()
@@ -407,14 +410,17 @@ fun ServerRow(sv: Server, st: UiState?, onOpen: () -> Unit, onNotify: (Boolean) 
                 Text(sv.name, style = MaterialTheme.typography.titleMedium)
                 Text(sv.address, style = MaterialTheme.typography.bodySmall, color = Dim)
                 Spacer(Modifier.height(6.dp))
-                Text(
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     when (st) {
-                        is UiState.Ok -> "● ${st.s.online}/${st.s.max} online" +
-                            (st.s.latencyMs?.let { "  ·  $it ms" } ?: "")
-                        is UiState.Err -> "○ offline"
-                        else -> "… checking"
+                        is UiState.Ok -> {
+                            Text("● ", color = if (st.s.online > 0) OnlineGreen else Dim)
+                            Text("${st.s.online}/${st.s.max} online")
+                            st.s.latencyMs?.let { Text("  ·  $it ms", color = Dim) }
+                        }
+                        is UiState.Err -> Text("○ offline", color = Dim)
+                        else -> Text("… checking", color = Dim)
                     }
-                )
+                }
             }
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("Alerts", style = MaterialTheme.typography.bodySmall, color = Dim)
@@ -468,7 +474,7 @@ fun InfoRow(k: String, v: androidx.compose.ui.text.AnnotatedString, vertical: an
     }
 
 @Composable
-fun Result(s: ServerStatus, history: LazyListScope.() -> Unit = {}) {
+fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> Unit = {}) {
     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             Panel {
@@ -503,13 +509,30 @@ fun Result(s: ServerStatus, history: LazyListScope.() -> Unit = {}) {
         }
         item {
             Panel {
-                Text("Online players", style = MaterialTheme.typography.titleMedium)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Online players", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    Text("${s.online}", color = if (s.online > 0) OnlineGreen else Dim)
+                }
                 Spacer(Modifier.height(8.dp))
                 if (s.players.isEmpty()) Text(
                     if (s.online > 0) "${s.online} online, but the server doesn't share names."
-                    else "Nobody online right now."
+                    else "Nobody online right now.",
+                    color = Dim,
                 )
-                s.players.forEach { Text("• $it", Modifier.padding(vertical = 1.dp)) }
+                // Show the merged member name next to a username, the same name the player cards use.
+                val memberOf = remember(hist) {
+                    hist?.members.orEmpty().flatMap { m -> m.usernames.map { it.lowercase() to m.name } }.toMap()
+                }
+                s.players.forEach { p ->
+                    Row(Modifier.padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(7.dp).background(OnlineGreen, RoundedCornerShape(4.dp)))
+                        Spacer(Modifier.width(8.dp))
+                        Text(p)
+                        memberOf[p.lowercase()]?.takeIf { !it.equals(p, ignoreCase = true) }?.let {
+                            Text("  ($it)", color = Dim, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
                 if (!s.fullPlayerList && s.online > 0) {
                     Spacer(Modifier.height(8.dp))
                     Text(
