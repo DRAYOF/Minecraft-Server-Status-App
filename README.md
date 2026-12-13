@@ -130,7 +130,7 @@ It only works while Minecraft is open on your PC and joined to the server. The C
 
 ### Setup
 1. The Playtime tracker must be set up (see above). After this update, run **Deploy playtime tracker** once.
-2. Download the mod: Actions > **Build chat mod** > latest run > Artifacts > `mcstatus-chat-mod` (a zip with the `.jar`).
+2. Download the mod: Actions > **Build chat mod** > latest run > Artifacts > `MC-Status-Chat-Mod-vX.Y` (a zip with `MC-Status-Chat-Mod-vX.Y.jar`, same version as the app).
 3. Install Fabric Loader for 26.3, then put the `.jar` and **Fabric API** (for 26.3) into `.minecraft/mods`.
 4. Start Minecraft once. It creates `.minecraft/config/mcstatus-chat.json`. Close the game and edit it:
    ```json
