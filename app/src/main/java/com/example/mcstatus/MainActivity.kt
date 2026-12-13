@@ -301,7 +301,7 @@ fun App() {
                     Text(if (refreshing) "Refreshing…" else "↻ Refresh")
                 }
                 TextButton(onClick = { showSettings = true }) { Text("Settings") }
-                TextButton(onClick = { showChat = true }) { Text("Chat") }
+                if (Cloud.synced(ctx)) TextButton(onClick = { showChat = true }) { Text("Chat") }
             }
             if (servers.isEmpty()) Text("No servers yet.", color = Dim)
             LazyColumn(verticalArrangement = Arrangement.spacedBy(Gap.Card)) {
@@ -594,6 +594,8 @@ fun SettingsScreen(onBack: () -> Unit) {
     val ctx = LocalContext.current
     var cfg by remember { mutableStateOf(SettingsStore.load(ctx)) }
     fun set(n: AppSettings) { cfg = n; SettingsStore.save(ctx, n) }
+    // Cloudflare-only options (Game chat, Cloud only in Battery Saver) show only once the tracker has synced.
+    var cloudOn by remember { mutableStateOf(Cloud.synced(ctx)) }
     fun ignoring() = (ctx.getSystemService(Context.POWER_SERVICE) as PowerManager)
         .isIgnoringBatteryOptimizations(ctx.packageName)
     var unrestricted by remember { mutableStateOf(ignoring()) }
@@ -715,7 +717,7 @@ fun SettingsScreen(onBack: () -> Unit) {
             }
         }
 
-        Panel {
+        if (cloudOn) Panel {
             Text("Game chat", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(Gap.Block))
             Text("Speed")
@@ -764,12 +766,9 @@ fun SettingsScreen(onBack: () -> Unit) {
             ToggleRow("Wi-Fi only", null, cfg.wifiOnly) {
                 set(cfg.copy(wifiOnly = it))
             }
-            ToggleRow(
+            if (cloudOn) ToggleRow(
                 "Cloud only in Battery Saver",
-                if (Cloud.enabled(ctx))
-                    "Tracker records instead"
-                else
-                    "Needs the tracker below",
+                "Tracker records instead",
                 cfg.slowOnSaver,
             ) { set(cfg.copy(slowOnSaver = it)) }
         }
@@ -802,13 +801,14 @@ fun SettingsScreen(onBack: () -> Unit) {
                         scope.launch {
                             withContext(Dispatchers.IO) { runCatching { Cloud.sync(ctx) } }
                             cStatus = Cloud.status(ctx)
+                            cloudOn = Cloud.synced(ctx)
                             cBusy = false
                         }
                     },
                     enabled = !cBusy && cUrl.isNotBlank() && cToken.isNotBlank(), modifier = Modifier.weight(1f),
                 ) { Text(if (cBusy) "Syncing…" else "Save & sync") }
                 if (Cloud.enabled(ctx)) OutlinedButton(
-                    onClick = { Cloud.save(ctx, "", ""); cUrl = ""; cToken = ""; cStatus = "Tracker off." },
+                    onClick = { Cloud.save(ctx, "", ""); cUrl = ""; cToken = ""; cStatus = "Tracker off."; cloudOn = false },
                     enabled = !cBusy, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, LineColor),
                 ) { Text("Turn off") }
             }
