@@ -102,7 +102,7 @@ fun ChatScreen(onBack: () -> Unit) {
         }
         Text("Game chat", style = MaterialTheme.typography.headlineMedium)
         game?.server?.let { Text(it, color = ChatDim) }
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(Gap.Card))
 
         Panel {
             val g = game
@@ -126,9 +126,9 @@ fun ChatScreen(onBack: () -> Unit) {
                     g == null -> "Install the chat mod on your PC."
                     else -> null
                 }
-            if (hint != null) Text(hint, color = ChatDim, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp))
+            if (hint != null) Text(hint, color = ChatDim, fontSize = 13.sp, modifier = Modifier.padding(top = Gap.Line))
         }
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(Gap.Card))
 
         if (lines.isEmpty()) {
             if (setUp && loaded && error == null) Text("No chat yet.", color = ChatDim)

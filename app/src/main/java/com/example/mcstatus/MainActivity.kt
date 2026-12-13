@@ -49,6 +49,21 @@ private val Dim = Color(0xFF9A9A9A)
 /** The one accent for "someone is online", used by the server list, the header and the player cards. */
 internal val OnlineGreen = Color(0xFF3DDC84)
 
+/**
+ * One spacing scale for the whole app, so the same kind of gap is always the same size:
+ * screens, cards and settings all line up.
+ */
+internal object Gap {
+    /** Between cards, inside every card's edge, and around each screen. */
+    val Card = 18.dp
+    /** Between blocks inside a card: a heading and its content, content and its buttons. */
+    val Block = 12.dp
+    /** Between items of the same kind: setting rows (8 above and below), buttons, text fields. */
+    val Item = 8.dp
+    /** Between a line of text and the small line under it. */
+    val Line = 4.dp
+}
+
 private val BwScheme = darkColorScheme(
     primary = White, onPrimary = Black,
     secondary = White, onSecondary = Black,
@@ -120,7 +135,7 @@ fun Panel(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> 
         shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = PanelColor),
         border = BorderStroke(1.dp, LineColor),
-    ) { Column(Modifier.padding(horizontal = 20.dp, vertical = 18.dp), content = content) }
+    ) { Column(Modifier.padding(Gap.Card), content = content) }
 }
 
 @Composable
@@ -262,7 +277,7 @@ fun App() {
         if (showSettings) showSettings = false else selectedId = null
     }
 
-    Column(Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = 18.dp, vertical = 16.dp)) {
+    Column(Modifier.fillMaxSize().statusBarsPadding().padding(Gap.Card)) {
         if (showSettings) {
             SettingsScreen { showSettings = false }
         } else if (showChat) {
@@ -276,7 +291,7 @@ fun App() {
                     border = BorderStroke(1.dp, White),
                 ) { Text("+ Add") }
             }
-            Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().padding(bottom = Gap.Card), verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = { refreshTick++ }, enabled = !refreshing) {
                     Text(if (refreshing) "Refreshing…" else "↻ Refresh")
                 }
@@ -284,7 +299,7 @@ fun App() {
                 TextButton(onClick = { showChat = true }) { Text("Chat") }
             }
             if (servers.isEmpty()) Text("No servers yet.", color = Dim)
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(Gap.Card)) {
                 items(servers, key = { it.id }) { sv ->
                     ServerRow(sv, statuses[sv.id], { selectedId = sv.id }, { requestNotify(sv.id, it) })
                 }
@@ -301,7 +316,7 @@ fun App() {
             }
             Text(sel.name, style = MaterialTheme.typography.headlineMedium)
             Text(sel.address, color = Dim)
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(Gap.Card))
             val scope = rememberCoroutineScope()
             val hist by produceState<History?>(null, sel.id, st, histTick) {
                 value = withContext(Dispatchers.IO) { Sessions.history(ctx, sel.id) }
@@ -319,7 +334,7 @@ fun App() {
             }
             when (st) {
                 is UiState.Ok -> Result(st.s, hist, historyBlock)
-                is UiState.Err -> LazyColumn(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                is UiState.Err -> LazyColumn(verticalArrangement = Arrangement.spacedBy(Gap.Card)) {
                     item { Text("Can't reach server: ${st.msg}", color = Dim) }
                     historyBlock()
                 }
@@ -409,7 +424,7 @@ fun ServerRow(sv: Server, st: UiState?, onOpen: () -> Unit, onNotify: (Boolean) 
             Column(Modifier.weight(1f)) {
                 Text(sv.name, style = MaterialTheme.typography.titleMedium)
                 Text(sv.address, style = MaterialTheme.typography.bodySmall, color = Dim)
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(Gap.Line))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     when (st) {
                         is UiState.Ok -> {
@@ -441,7 +456,7 @@ fun ServerDialog(initial: Server?, onSave: (String, String) -> Unit, onDelete: (
         text = {
             Column {
                 OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true)
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(Gap.Item))
                 OutlinedTextField(addr, { addr = it }, label = { Text("Address") }, singleLine = true)
             }
         },
@@ -475,7 +490,7 @@ fun InfoRow(k: String, v: androidx.compose.ui.text.AnnotatedString, vertical: an
 
 @Composable
 fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> Unit = {}) {
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(Gap.Card)) {
         item {
             Panel {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -495,11 +510,11 @@ fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> 
         item {
             Panel {
                 Text("Stats", style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(Gap.Block))
                 Stat("Players", "${s.online} / ${s.max}")
                 LinearProgressIndicator(
                     progress = { if (s.max > 0) (s.online.toFloat() / s.max).coerceIn(0f, 1f) else 0f },
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = Gap.Item),
                 )
                 Stat("Version", s.version)
                 Stat("Protocol", s.protocol.toString())
@@ -513,7 +528,7 @@ fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> 
                     Text("Online players", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                     Text("${s.online}", color = if (s.online > 0) OnlineGreen else Dim)
                 }
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(Gap.Block))
                 if (s.players.isEmpty()) Text(
                     if (s.online > 0) "${s.online} online, but the server doesn't share names."
                     else "Nobody online right now.",
@@ -534,7 +549,7 @@ fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> 
                     }
                 }
                 if (!s.fullPlayerList && s.online > 0) {
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(Gap.Block))
                     Text(
                         "Sample only (enable-query is off)",
                         style = MaterialTheme.typography.bodySmall, color = Dim,
@@ -549,7 +564,7 @@ fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> 
 
 @Composable
 fun ToggleRow(title: String, sub: String?, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().padding(vertical = Gap.Item), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(title)
             if (sub != null) Text(sub, style = MaterialTheme.typography.bodySmall, color = Dim)
@@ -639,7 +654,7 @@ fun SettingsScreen(onBack: () -> Unit) {
         )
     }
 
-    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(Gap.Card)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("‹ Back") }
         }
@@ -647,7 +662,8 @@ fun SettingsScreen(onBack: () -> Unit) {
 
         Panel {
             Text("Notifications", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(8.dp))
+            // Setting rows carry Gap.Item above and below, so Line + Item = Block.
+            Spacer(Modifier.height(Gap.Line))
             ToggleRow("Player joined", null, cfg.notifyJoin) {
                 set(cfg.copy(notifyJoin = it))
             }
@@ -674,13 +690,13 @@ fun SettingsScreen(onBack: () -> Unit) {
                 HourStepper("To", cfg.quietEnd) { set(cfg.copy(quietEnd = it)) }
             }
             if (!cfg.notifyJoin && !cfg.notifyLeave && !cfg.notifyCount && !cfg.notifyServer) {
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(Gap.Line))
                 Text(
                     "All alerts off",
                     style = MaterialTheme.typography.bodySmall, color = Dim,
                 )
             }
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(Gap.Line))
             OutlinedButton(onClick = {
                 runCatching {
                     ctx.startActivity(
@@ -696,7 +712,7 @@ fun SettingsScreen(onBack: () -> Unit) {
 
         Panel {
             Text("Time format", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(Gap.Block))
             ChoiceRow(listOf(1 to "24-hour (14:00)", 0 to "12-hour (2 PM)"), if (cfg.use24h) 1 else 0) {
                 set(cfg.copy(use24h = it == 1))
             }
@@ -704,7 +720,7 @@ fun SettingsScreen(onBack: () -> Unit) {
 
         Panel {
             Text("App refresh", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(Gap.Block))
             ChoiceRow(listOf(5 to "5s", 10 to "10s", 30 to "30s", 60 to "1m"), cfg.uiRefreshSec) {
                 set(cfg.copy(uiRefreshSec = it))
             }
@@ -712,8 +728,8 @@ fun SettingsScreen(onBack: () -> Unit) {
 
         Panel {
             Text("Background checks", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(12.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Spacer(Modifier.height(Gap.Block))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Gap.Item)) {
                 listOf(15 to "15s", 30 to "30s", 60 to "1m", 300 to "5m", 900 to "15m").forEach { (sec, label) ->
                     val m = Modifier.weight(1f)
                     if (cfg.intervalSec == sec) {
@@ -730,7 +746,7 @@ fun SettingsScreen(onBack: () -> Unit) {
 
         Panel {
             Text("Save battery", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(Gap.Line))
             ToggleRow("Wi-Fi only", null, cfg.wifiOnly) {
                 set(cfg.copy(wifiOnly = it))
             }
@@ -746,7 +762,7 @@ fun SettingsScreen(onBack: () -> Unit) {
 
         Panel {
             Text("Playtime tracker", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(Gap.Block))
             var cUrl by remember { mutableStateOf(Cloud.url(ctx)) }
             var cToken by remember { mutableStateOf(Cloud.token(ctx)) }
             var cStatus by remember { mutableStateOf(Cloud.status(ctx)) }
@@ -756,14 +772,14 @@ fun SettingsScreen(onBack: () -> Unit) {
                 label = { Text("Tracker address") },
                 placeholder = { Text("mc-status-tracker.NAME.workers.dev") },
             )
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(Gap.Item))
             OutlinedTextField(
                 cToken, { cToken = it }, Modifier.fillMaxWidth(), singleLine = true,
                 label = { Text("Token") },
                 visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
             )
-            Spacer(Modifier.height(12.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Spacer(Modifier.height(Gap.Block))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Gap.Item)) {
                 Button(
                     onClick = {
                         Cloud.save(ctx, cUrl, cToken)
@@ -783,15 +799,15 @@ fun SettingsScreen(onBack: () -> Unit) {
                 ) { Text("Turn off") }
             }
             if (cStatus.isNotBlank()) {
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(Gap.Item))
                 Text(cStatus, style = MaterialTheme.typography.bodySmall, color = Dim)
             }
         }
 
         Panel {
             Text("Backup", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(12.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Spacer(Modifier.height(Gap.Block))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Gap.Item)) {
                 Button(
                     onClick = {
                         val day = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
@@ -808,12 +824,12 @@ fun SettingsScreen(onBack: () -> Unit) {
 
         Panel {
             Text("Background restrictions", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(Gap.Block))
             Text(
                 if (unrestricted) "Unrestricted" else "Android may pause alerts while the phone sleeps",
                 style = MaterialTheme.typography.bodySmall, color = Dim,
             )
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(Gap.Block))
             if (!unrestricted) {
                 Button(onClick = {
                     val i = Intent(
@@ -826,16 +842,16 @@ fun SettingsScreen(onBack: () -> Unit) {
                         }
                     }
                 }, modifier = Modifier.fillMaxWidth()) { Text("Allow unrestricted use") }
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(Gap.Item))
             }
             if (Build.VERSION.SDK_INT >= 31) {
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(Gap.Line))
                 Text(
                     if (exact) "On-time checks: on" else "On-time checks: off",
                     style = MaterialTheme.typography.bodySmall, color = Dim,
                 )
                 if (!exact) {
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(Gap.Item))
                     Button(onClick = {
                         runCatching {
                             launcher.launch(
@@ -847,7 +863,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                         }
                     }, modifier = Modifier.fillMaxWidth()) { Text("Allow alarms & reminders") }
                 }
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(Gap.Item))
             }
             OutlinedButton(onClick = {
                 runCatching {
@@ -860,7 +876,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                 }
             }, modifier = Modifier.fillMaxWidth(), border = BorderStroke(1.dp, LineColor)) { Text("Open app settings") }
             oemBatteryTip()?.let {
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(Gap.Item))
                 Text(it, style = MaterialTheme.typography.bodySmall, color = Dim)
             }
         }
@@ -870,7 +886,7 @@ fun SettingsScreen(onBack: () -> Unit) {
 
 @Composable
 fun ChoiceRow(options: List<Pair<Int, String>>, selected: Int, onPick: (Int) -> Unit) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Gap.Item)) {
         options.forEach { (value, label) ->
             val m = Modifier.weight(1f)
             if (selected == value) {
