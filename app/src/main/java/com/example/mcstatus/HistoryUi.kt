@@ -1,6 +1,17 @@
 package com.example.mcstatus
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.background
@@ -307,51 +318,77 @@ fun WeekBars(w: WeekStats) {
 @Composable
 fun MemberCard(m: MemberStats, onlineNow: Boolean, onMerge: () -> Unit, onSplit: () -> Unit) {
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
+    // Collapsed by default: tap the header to show the full stats. Remembered per member.
+    var expanded by rememberSaveable(m.name) { mutableStateOf(false) }
+    val chevron by animateFloatAsState(if (expanded) 180f else 0f, tween(CARD_ANIM_MS), label = "chevron")
     Panel {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { expanded = !expanded },
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    m.name, Modifier.weight(1f).padding(end = 8.dp), style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                if (onlineNow) OnlinePill()
+                Text(
+                    "▾", Modifier.padding(start = 10.dp).rotate(chevron),
+                    color = dim, fontSize = 16.sp,
+                )
+            }
             Text(
-                m.name, Modifier.weight(1f).padding(end = 8.dp), style = MaterialTheme.typography.titleMedium,
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                when {
+                    // The live check and the recorded session agree: show how long they've been on.
+                    onlineNow && m.online -> "Here since ${fmtWhen(m.lastStart)} (${fmtDur(m.lastEnd - m.lastStart)} so far)"
+                    // Seen by the live check but not recorded yet (recording off, or the next check will add it).
+                    onlineNow -> "Online now · previous visit ended ${fmtWhen(m.lastEnd)}"
+                    else -> "Last seen ${fmtWhen(m.lastEnd)} · stayed ${fmtDur(m.lastEnd - m.lastStart)}"
+                },
+                style = MaterialTheme.typography.bodySmall, color = dim,
             )
-            if (onlineNow) OnlinePill()
         }
-        if (m.usernames.size > 1 || m.usernames.firstOrNull() != m.name)
-            Text("Usernames: " + m.usernames.joinToString(", "), style = MaterialTheme.typography.bodySmall, color = dim)
-        Text(
-            when {
-                // The live check and the recorded session agree: show how long they've been on.
-                onlineNow && m.online -> "Here since ${fmtWhen(m.lastStart)} (${fmtDur(m.lastEnd - m.lastStart)} so far)"
-                // Seen by the live check but not recorded yet (recording off, or the next check will add it).
-                onlineNow -> "Online now · previous visit ended ${fmtWhen(m.lastEnd)}"
-                else -> "Last seen ${fmtWhen(m.lastEnd)} · stayed ${fmtDur(m.lastEnd - m.lastStart)}"
-            },
-            style = MaterialTheme.typography.bodySmall, color = dim,
-        )
-        Spacer(Modifier.height(8.dp))
-        // Shown from the first session: what happened per day comes first, then the overall numbers.
-        val w = m.week
-        val todaySessions = w.daySessions[w.today]
-        Stat("Today", "${fmtDur(w.dayMs[w.today])} · $todaySessions ${if (todaySessions == 1) "session" else "sessions"}")
-        val weekMs = w.dayMs.sum()
-        val weekSessions = w.daySessions.sum()
-        Stat("This week", "${fmtDur(weekMs)} · $weekSessions ${if (weekSessions == 1) "session" else "sessions"}")
-        Spacer(Modifier.height(10.dp))
-        WeekBars(w)
-        Spacer(Modifier.height(10.dp))
-        Text("All time", style = MaterialTheme.typography.labelLarge)
-        Stat("Total time", fmtDur(m.totalMs))
-        Stat("Sessions", m.sessions.toString())
-        Stat("Days played", m.activeDays.toString())
-        Stat("Per day played", "${fmtDur(m.totalMs / m.activeDays)} · " +
-            "%.1f sessions".format(m.sessions.toDouble() / m.activeDays))
-        Stat("Average session", fmtDur(m.totalMs / maxOf(m.sessions, 1)))
-        Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.End) {
-            if (m.usernames.size > 1 || m.usernames.firstOrNull() != m.name)
-                TextButton(onClick = onSplit) { Text("Split") }
-            TextButton(onClick = onMerge) { Text("Merge") }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(tween(CARD_ANIM_MS, easing = FastOutSlowInEasing), expandFrom = Alignment.Top) +
+                fadeIn(tween(CARD_ANIM_MS)),
+            exit = shrinkVertically(tween(CARD_ANIM_MS - 40, easing = FastOutSlowInEasing), shrinkTowards = Alignment.Top) +
+                fadeOut(tween(CARD_ANIM_MS - 80)),
+        ) {
+            Column {
+                if (m.usernames.size > 1 || m.usernames.firstOrNull() != m.name)
+                    Text("Usernames: " + m.usernames.joinToString(", "), style = MaterialTheme.typography.bodySmall, color = dim)
+                Spacer(Modifier.height(8.dp))
+                // What happened per day comes first, then the overall numbers.
+                val w = m.week
+                val todaySessions = w.daySessions[w.today]
+                Stat("Today", "${fmtDur(w.dayMs[w.today])} · $todaySessions ${if (todaySessions == 1) "session" else "sessions"}")
+                val weekMs = w.dayMs.sum()
+                val weekSessions = w.daySessions.sum()
+                Stat("This week", "${fmtDur(weekMs)} · $weekSessions ${if (weekSessions == 1) "session" else "sessions"}")
+                Spacer(Modifier.height(10.dp))
+                WeekBars(w)
+                Spacer(Modifier.height(10.dp))
+                Text("All time", style = MaterialTheme.typography.labelLarge)
+                Stat("Total time", fmtDur(m.totalMs))
+                Stat("Sessions", m.sessions.toString())
+                Stat("Days played", m.activeDays.toString())
+                Stat("Per day played", "${fmtDur(m.totalMs / m.activeDays)} · " +
+                    "%.1f sessions".format(m.sessions.toDouble() / m.activeDays))
+                Stat("Average session", fmtDur(m.totalMs / maxOf(m.sessions, 1)))
+                Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.End) {
+                    if (m.usernames.size > 1 || m.usernames.firstOrNull() != m.name)
+                        TextButton(onClick = onSplit) { Text("Split") }
+                    TextButton(onClick = onMerge) { Text("Merge") }
+                }
+            }
         }
     }
 }
+
+/** Open/close time for a player card: quick, but long enough to follow. */
+private const val CARD_ANIM_MS = 220
 
 /**
  * Picks which other members belong to the same person as [base], and the name to show for them.
@@ -454,7 +491,7 @@ fun LazyListScope.historyItems(
             Spacer(Modifier.height(8.dp))
             Text(
                 "Times are measured at each check, so lengths are accurate to about your check interval. " +
-                    "Stats show from the first session. " +
+                    "Tap a player to see their stats. " +
                     "Use Merge to combine usernames that belong to the same person; switching between them counts as one session.",
                 style = MaterialTheme.typography.bodySmall, color = dim,
             )
