@@ -8,7 +8,10 @@
 //   GET  /api/sessions      -> sessions changed since ?cursor=..., plus every session still open
 //   POST /api/chat          -> from the Minecraft client mod: {"server","player","lines":[{"t","from","text"}]}
 //                              (empty lines = "game still running" heartbeat)
-//   GET  /api/chat          -> chat lines with id > ?after=..., plus when the game last checked in
+//                              plus "done":[{"id","ok","note"}] for app messages it handled.
+//                              Answers with "outbox": app messages waiting to be sent in game.
+//   GET  /api/chat          -> chat lines with id > ?after=..., when the game last checked in, recent app messages
+//   POST /api/chat/send     -> from the app: {"text","server"}: a chat line or /command to send as the player
 import { connect } from "cloudflare:sockets";
 import { DurableObject } from "cloudflare:workers";
 
@@ -20,6 +23,10 @@ const PARTIAL_GAP_MS = 10 * 60_000; // partial player list: unseen this long cou
 const KEEP_MS = 400 * 86_400_000;   // keep a bit over a year of sessions
 const PAGE = 2000;
 const CHAT_KEEP = 500;              // keep the newest chat lines only
+const OUT_MAX_TEXT = 256;           // Minecraft's own chat limit
+const OUT_EXPIRE_MS = 60_000;       // an app message not sent within a minute is dropped
+const OUT_MAX_PENDING = 5;          // stop the app from piling up messages
+const OUT_KEEP = 50;
 const CHAT_MAX_BATCH = 50;          // lines per POST from the mod
 const CHAT_MAX_TEXT = 1024;         // characters per line
 
@@ -159,6 +166,10 @@ export class Tracker extends DurableObject {
       CREATE TABLE IF NOT EXISTS chat (
         id INTEGER PRIMARY KEY AUTOINCREMENT, t INTEGER NOT NULL, server TEXT, sender TEXT, text TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS chat_game (k INTEGER PRIMARY KEY CHECK (k = 1), seen INTEGER, server TEXT, player TEXT);
+      CREATE TABLE IF NOT EXISTS chat_out (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, t INTEGER NOT NULL, server TEXT NOT NULL, text TEXT NOT NULL,
+        status TEXT NOT NULL, done_t INTEGER, note TEXT);
+      CREATE INDEX IF NOT EXISTS idx_out_status ON chat_out(status, id);
     `);
   }
 
@@ -184,7 +195,38 @@ export class Tracker extends DurableObject {
       const top = this.sql.exec("SELECT MAX(id) AS m FROM chat").one().m || 0;
       if (top > CHAT_KEEP) this.sql.exec("DELETE FROM chat WHERE id <= ?", top - CHAT_KEEP);
     }
-    return { ok: true };
+    // Results for app messages the mod handled.
+    const done = Array.isArray(body && body.done) ? body.done.slice(0, 20) : [];
+    for (const d of done) {
+      if (!d || !Number.isInteger(d.id)) continue;
+      this.sql.exec("UPDATE chat_out SET status=?, done_t=?, note=? WHERE id=? AND status='pending'",
+        d.ok ? "sent" : "failed", now, d.note ? String(d.note).slice(0, 200) : null, d.id);
+    }
+    this.expireOut(now);
+    const outbox = this.sql.exec(
+      "SELECT id, server, text FROM chat_out WHERE status='pending' ORDER BY id LIMIT ?", OUT_MAX_PENDING).toArray();
+    return { ok: true, outbox };
+  }
+
+  expireOut(now) {
+    this.sql.exec("UPDATE chat_out SET status='expired', done_t=? WHERE status='pending' AND t < ?", now, now - OUT_EXPIRE_MS);
+  }
+
+  /** A chat line or /command from the app, to be sent in game by the mod. */
+  chatSend(body, now) {
+    // Drop control characters and the section sign: Minecraft kicks players who send them.
+    const text = String((body && body.text) || "").replace(/\u00a7./g, "").replace(/[\u0000-\u001f\u007f\u00a7]/g, "").trim();
+    const server = String((body && body.server) || "").trim().toLowerCase().slice(0, 255);
+    if (!text) return { error: "Type a message first." };
+    if (text.length > OUT_MAX_TEXT) return { error: `Messages can be at most ${OUT_MAX_TEXT} characters.` };
+    if (!server) return { error: "The game isn't in a server right now." };
+    this.expireOut(now);
+    const pending = this.sql.exec("SELECT COUNT(*) AS n FROM chat_out WHERE status='pending'").one().n;
+    if (pending >= OUT_MAX_PENDING) return { error: "Still sending your earlier messages. Wait a moment." };
+    this.sql.exec("INSERT INTO chat_out(t, server, text, status) VALUES(?,?,?,'pending')", now, server, text);
+    const top = this.sql.exec("SELECT MAX(id) AS m FROM chat_out").one().m || 0;
+    if (top > OUT_KEEP) this.sql.exec("DELETE FROM chat_out WHERE id <= ?", top - OUT_KEEP);
+    return { ok: true, id: top };
   }
 
   chatGet(after, now) {
@@ -194,7 +236,11 @@ export class Tracker extends DurableObject {
       .toArray().reverse()
       .map((r) => ({ id: r.id, t: r.t, server: r.server, from: r.sender, text: r.text }));
     const g = this.sql.exec("SELECT seen, server, player FROM chat_game WHERE k=1").toArray()[0] || null;
-    return { now, lines, game: g ? { seen: g.seen, server: g.server, player: g.player } : null };
+    this.expireOut(now);
+    const outbox = this.sql.exec(
+      "SELECT id, t, text, status, done_t, note FROM chat_out ORDER BY id DESC LIMIT 5").toArray()
+      .map((r) => ({ id: r.id, t: r.t, text: r.text, status: r.status, doneT: r.done_t, note: r.note }));
+    return { now, lines, game: g ? { seen: g.seen, server: g.server, player: g.player } : null, outbox };
   }
 
   list() {
@@ -344,6 +390,11 @@ export default {
       const body = await req.json().catch(() => null);
       if (!body) return json({ error: "Send JSON." }, 400);
       return json(await stub(env).chatPost(body, Date.now()));
+    }
+    if (url.pathname === "/api/chat/send" && req.method === "POST") {
+      const body = await req.json().catch(() => null);
+      const r = await stub(env).chatSend(body, Date.now());
+      return json(r, r.error ? 400 : 200);
     }
     if (url.pathname === "/api/chat" && req.method === "GET")
       return json(await stub(env).chatGet(url.searchParams.get("after"), Date.now()));
