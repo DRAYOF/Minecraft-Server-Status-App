@@ -62,6 +62,11 @@ internal object Gap {
     val Item = 8.dp
     /** Between a line of text and the small line under it. */
     val Line = 4.dp
+    /**
+     * Every setting row is exactly this tall, with its text and switch centred, so rows with and
+     * without a small line under the title sit the same distance apart.
+     */
+    val Row = 56.dp
 }
 
 private val BwScheme = darkColorScheme(
@@ -564,7 +569,7 @@ fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> 
 
 @Composable
 fun ToggleRow(title: String, sub: String?, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(vertical = Gap.Item), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().heightIn(min = Gap.Row), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(title)
             if (sub != null) Text(sub, style = MaterialTheme.typography.bodySmall, color = Dim)
@@ -576,7 +581,7 @@ fun ToggleRow(title: String, sub: String?, checked: Boolean, onChange: (Boolean)
 
 @Composable
 fun HourStepper(label: String, hour: Int, onChange: (Int) -> Unit) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().heightIn(min = Gap.Row), verticalAlignment = Alignment.CenterVertically) {
         Text(label, Modifier.weight(1f), color = Dim)
         TextButton(onClick = { onChange((hour + 23) % 24) }) { Text("–") }
         Text(TimeFmt.hour(hour))
@@ -662,8 +667,6 @@ fun SettingsScreen(onBack: () -> Unit) {
 
         Panel {
             Text("Notifications", style = MaterialTheme.typography.titleMedium)
-            // Setting rows carry Gap.Item above and below, so Line + Item = Block.
-            Spacer(Modifier.height(Gap.Line))
             ToggleRow("Player joined", null, cfg.notifyJoin) {
                 set(cfg.copy(notifyJoin = it))
             }
@@ -689,14 +692,8 @@ fun SettingsScreen(onBack: () -> Unit) {
                 HourStepper("From", cfg.quietStart) { set(cfg.copy(quietStart = it)) }
                 HourStepper("To", cfg.quietEnd) { set(cfg.copy(quietEnd = it)) }
             }
-            if (!cfg.notifyJoin && !cfg.notifyLeave && !cfg.notifyCount && !cfg.notifyServer) {
-                Spacer(Modifier.height(Gap.Line))
-                Text(
-                    "All alerts off",
-                    style = MaterialTheme.typography.bodySmall, color = Dim,
-                )
-            }
-            Spacer(Modifier.height(Gap.Line))
+            if (!cfg.notifyJoin && !cfg.notifyLeave && !cfg.notifyCount && !cfg.notifyServer)
+                Text("All alerts off", Modifier.padding(bottom = Gap.Block), style = MaterialTheme.typography.bodySmall, color = Dim)
             OutlinedButton(onClick = {
                 runCatching {
                     ctx.startActivity(
@@ -746,14 +743,13 @@ fun SettingsScreen(onBack: () -> Unit) {
 
         Panel {
             Text("Save battery", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(Gap.Line))
             ToggleRow("Wi-Fi only", null, cfg.wifiOnly) {
                 set(cfg.copy(wifiOnly = it))
             }
             ToggleRow(
                 "Cloud only in Battery Saver",
                 if (Cloud.enabled(ctx))
-                    "Phone checks and alerts pause; the tracker records"
+                    "Tracker records instead"
                 else
                     "Needs the tracker below",
                 cfg.slowOnSaver,
