@@ -176,6 +176,7 @@ export class Tracker extends DurableObject {
     `);
     const gcols = this.sql.exec("PRAGMA table_info(chat_game)").toArray().map((c) => c.name);
     if (!gcols.includes("app_seen")) this.sql.exec("ALTER TABLE chat_game ADD COLUMN app_seen INTEGER");
+    if (!gcols.includes("app_every")) this.sql.exec("ALTER TABLE chat_game ADD COLUMN app_every INTEGER");
   }
 
   // ---------- game chat ----------
@@ -191,7 +192,7 @@ export class Tracker extends DurableObject {
       const sender = l.from ? String(l.from).slice(0, 32) : null;
       this.sql.exec("INSERT INTO chat(t, server, sender, text) VALUES(?,?,?,?)", t, server, sender, text);
     }
-    const g = this.sql.exec("SELECT seen, server, player, app_seen FROM chat_game WHERE k=1").toArray()[0];
+    const g = this.sql.exec("SELECT seen, server, player, app_seen, app_every FROM chat_game WHERE k=1").toArray()[0];
     if (!g || g.server !== server || g.player !== player || now - (g.seen || 0) >= TOUCH_MS) this.sql.exec(
       "INSERT INTO chat_game(k, seen, server, player) VALUES(1,?,?,?) " +
       "ON CONFLICT(k) DO UPDATE SET seen=excluded.seen, server=excluded.server, player=excluded.player",
@@ -212,7 +213,7 @@ export class Tracker extends DurableObject {
     this.expireOut(now);
     const outbox = this.sql.exec(
       "SELECT id, server, text FROM chat_out WHERE status='pending' ORDER BY id LIMIT ?", OUT_MAX_PENDING).toArray();
-    return { ok: true, outbox, watching };
+    return { ok: true, outbox, watching, every: watching ? g.app_every || 1000 : null };
   }
 
   expireOut(now) {
@@ -236,16 +237,18 @@ export class Tracker extends DurableObject {
     return { ok: true, id: top };
   }
 
-  chatGet(after, now, fast) {
+  chatGet(after, now, fast, every) {
     const a = Number(after) || 0;
     const lines = this.sql.exec(
       "SELECT id, t, server, sender, text FROM chat WHERE id > ? ORDER BY id DESC LIMIT ?", a, CHAT_KEEP)
       .toArray().reverse()
       .map((r) => ({ id: r.id, t: r.t, server: r.server, from: r.sender, text: r.text }));
-    const g = this.sql.exec("SELECT seen, server, player, app_seen FROM chat_game WHERE k=1").toArray()[0] || null;
+    const g = this.sql.exec("SELECT seen, server, player, app_seen, app_every FROM chat_game WHERE k=1").toArray()[0] || null;
+    const ev = Math.min(10_000, Math.max(1_000, Number(every) || 1_000));
     // Tell the mod the Chat screen is open, so it checks in every second.
-    if (fast && !g) this.sql.exec("INSERT INTO chat_game(k, app_seen) VALUES(1,?)", now);
-    else if (fast && now - (g.app_seen || 0) >= TOUCH_MS) this.sql.exec("UPDATE chat_game SET app_seen=? WHERE k=1", now);
+    if (fast && !g) this.sql.exec("INSERT INTO chat_game(k, app_seen, app_every) VALUES(1,?,?)", now, ev);
+    else if (fast && (now - (g.app_seen || 0) >= TOUCH_MS || g.app_every !== ev))
+      this.sql.exec("UPDATE chat_game SET app_seen=?, app_every=? WHERE k=1", now, ev);
     this.expireOut(now);
     const outbox = this.sql.exec(
       "SELECT id, t, text, status, done_t, note FROM chat_out ORDER BY id DESC LIMIT 5").toArray()
@@ -407,7 +410,8 @@ export default {
       return json(r, r.error ? 400 : 200);
     }
     if (url.pathname === "/api/chat" && req.method === "GET")
-      return json(await stub(env).chatGet(url.searchParams.get("after"), Date.now(), url.searchParams.get("fast") === "1"));
+      return json(await stub(env).chatGet(url.searchParams.get("after"), Date.now(),
+        url.searchParams.get("fast") === "1", url.searchParams.get("every")));
     return json({ error: "Not found" }, 404);
   },
 

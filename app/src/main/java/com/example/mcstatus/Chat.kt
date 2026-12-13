@@ -43,15 +43,14 @@ object ChatApi {
     /** No heartbeat for this long: the game is closed (the mod checks in every 30 s). */
     const val STALE_MS = 75_000L
     const val MAX_TEXT = 256
-    const val FAST_POLL_MS = 1_000L
     const val SLOW_POLL_MS = 5_000L
-    const val IDLE_MS = 10 * 60_000L
 
     /** Lines newer than [after]. Throws with a plain-English message on failure. */
-    fun fetch(ctx: android.content.Context, after: Long, fast: Boolean): ChatPage {
+    /** [everyMs] > 0: the Chat screen is open and active; the mod then checks in this often too. */
+    fun fetch(ctx: android.content.Context, after: Long, everyMs: Long): ChatPage {
         val base = Cloud.url(ctx)
         val token = Cloud.token(ctx)
-        val r = JSONObject(Cloud.call("GET", "$base/api/chat?after=$after" + (if (fast) "&fast=1" else ""), token, null))
+        val r = JSONObject(Cloud.call("GET", "$base/api/chat?after=$after" + (if (everyMs > 0) "&fast=1&every=$everyMs" else ""), token, null))
         val arr = r.optJSONArray("lines")
         val lines = (0 until (arr?.length() ?: 0)).map { i ->
             val o = arr!!.getJSONObject(i)
@@ -109,8 +108,10 @@ fun ChatScreen(onBack: () -> Unit) {
         if (!setUp || !fg) return@LaunchedEffect
         while (true) {
             val after = lines.lastOrNull()?.id ?: 0L
-            val fast = System.currentTimeMillis() - lastActivity <= ChatApi.IDLE_MS
-            val page = withContext(Dispatchers.IO) { runCatching { ChatApi.fetch(ctx, after, fast) } }
+            val cfg = SettingsStore.load(ctx)   // read each round, so a change in Settings applies at once
+            val everyMs = cfg.chatPollSec.coerceIn(1, 10) * 1000L
+            val fast = cfg.chatIdleMin == 0 || System.currentTimeMillis() - lastActivity <= cfg.chatIdleMin * 60_000L
+            val page = withContext(Dispatchers.IO) { runCatching { ChatApi.fetch(ctx, after, if (fast) everyMs else 0L) } }
             page.onSuccess { p ->
                 error = null
                 game = p.game
@@ -127,8 +128,7 @@ fun ChatScreen(onBack: () -> Unit) {
                 }
             }.onFailure { e -> error = if (e is Exception) Cloud.explain(e) else e.toString() }
             loaded = true
-            val idle = System.currentTimeMillis() - lastActivity > ChatApi.IDLE_MS
-            delay(if (idle) ChatApi.SLOW_POLL_MS else ChatApi.FAST_POLL_MS)
+            delay(if (fast) everyMs else maxOf(everyMs, ChatApi.SLOW_POLL_MS))
         }
     }
 
@@ -225,6 +225,15 @@ fun ChatScreen(onBack: () -> Unit) {
             if (draft.isNotEmpty()) Text("${draft.length}/${ChatApi.MAX_TEXT}", color = ChatDim, fontSize = 13.sp)
         }
     }
+}
+
+/** Settings hint: delay and Cloudflare cost for a chat update speed (app + mod both check this often). */
+fun chatSpeedNote(sec: Int): String {
+    val perHour = 2 * 3600 / sec
+    val budget = 97_000                       // free plan 100,000 a day, minus the tracker's own checks
+    val fits = if (perHour * 24 <= budget) "so open chat all day fits the free plan."
+        else "so roughly ${budget / perHour} hours of open chat a day on the free plan."
+    return "Messages arrive in about $sec–${sec * 2} s. About ${"%,d".format(perHour)} Cloudflare requests an hour, $fits"
 }
 
 private fun short(s: String) = if (s.length <= 40) s else s.take(39) + "…"

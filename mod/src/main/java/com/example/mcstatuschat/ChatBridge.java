@@ -77,6 +77,7 @@ public final class ChatBridge implements ClientModInitializer {
 	private long lastSent;
 	private long lastGameSend;
 	private volatile boolean watching;   // tracker says the app's Chat screen is open
+	private volatile long watchEvery = FAST_MS;  // how often the app asked us to check in (its Settings)
 	/** App message ids already handled, so one is never sent twice. */
 	private final java.util.Set<Long> handled = java.util.Collections.newSetFromMap(new java.util.LinkedHashMap<>() {
 		@Override protected boolean removeEldestEntry(java.util.Map.Entry<Long, Boolean> e) { return size() > 200; }
@@ -138,7 +139,7 @@ public final class ChatBridge implements ClientModInitializer {
 			boolean due;
 			if (left || !done.isEmpty()) due = since >= FAST_MS - 100;
 			else if (sv == null) due = !queue.isEmpty() && since >= NORMAL_MS;
-			else if (watching) due = since >= FAST_MS - 100;                 // Chat screen open: every second
+			else if (watching) due = since >= watchEvery - 100;              // Chat screen open: the app's speed
 			else if (!queue.isEmpty() || config.allow_send) due = since >= NORMAL_MS - 100;
 			else due = since >= HEARTBEAT_MS;
 			if (!due) return;
@@ -210,6 +211,8 @@ public final class ChatBridge implements ClientModInitializer {
 		}
 		if (r == null) return;
 		watching = r.has("watching") && r.get("watching").getAsBoolean();
+		if (watching && r.has("every") && !r.get("every").isJsonNull())
+			watchEvery = Math.max(1_000, Math.min(10_000, r.get("every").getAsLong()));
 		if (!r.has("outbox") || !r.get("outbox").isJsonArray()) return;
 		JsonArray out = r.getAsJsonArray("outbox");
 		for (int i = 0; i < out.size(); i++) {

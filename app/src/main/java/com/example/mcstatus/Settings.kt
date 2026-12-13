@@ -21,6 +21,9 @@ data class AppSettings(
     val notifyServer: Boolean = true, // server went offline / is back online
     // UI
     val use24h: Boolean = true,
+    // Game chat: how often the Chat screen (and the mod) check while Chat is open, and when to slow down.
+    val chatPollSec: Int = 1,
+    val chatIdleMin: Int = 10, // 0 = never slow down
 )
 
 object SettingsStore {
@@ -34,6 +37,7 @@ object SettingsStore {
             p.getBoolean("notify_join", true), p.getBoolean("notify_leave", true),
             p.getBoolean("notify_count", true), p.getBoolean("notify_server", true),
             p.getBoolean("use_24h", true),
+            p.getInt("chat_poll", 1), p.getInt("chat_idle", 10),
         )
     }
 
@@ -45,7 +49,8 @@ object SettingsStore {
             .putInt("ui_refresh", s.uiRefreshSec)
             .putBoolean("notify_join", s.notifyJoin).putBoolean("notify_leave", s.notifyLeave)
             .putBoolean("notify_count", s.notifyCount).putBoolean("notify_server", s.notifyServer)
-            .putBoolean("use_24h", s.use24h).apply()
+            .putBoolean("use_24h", s.use24h)
+            .putInt("chat_poll", s.chatPollSec).putInt("chat_idle", s.chatIdleMin).apply()
         TimeFmt.use24h.value = s.use24h
     }
 }

@@ -130,8 +130,8 @@ app's reply box are sent in game as you. Limits: one message every 3 seconds, 25
 the game is on, and a message the game doesn't pick up within 1 minute is dropped. Nothing else is ever done
 in game (no movement or clicking). Check your server's rules about chatting while away.
 
-**Speed:** while the Chat screen is open (and you used it in the last 10 minutes) the app and the mod both check
-every second, so messages arrive in about 1 to 2 seconds. Otherwise the mod checks every 3 s (30 s when idle and
+**Speed (Settings > Game chat):** while the Chat screen is open (and used recently) the app and the mod both check
+at the chosen speed (1, 2, 3 or 5 s; default 1 s). After the chosen idle time the app slows to every 5 s. Otherwise the mod checks every 3 s (30 s when idle and
 read-only) and the app slows to every 5 s.
 
 It only works while Minecraft is open on your PC and joined to the server. The Chat screen says

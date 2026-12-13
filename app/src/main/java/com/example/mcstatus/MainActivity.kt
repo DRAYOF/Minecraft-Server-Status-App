@@ -716,6 +716,29 @@ fun SettingsScreen(onBack: () -> Unit) {
         }
 
         Panel {
+            Text("Game chat", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(Gap.Block))
+            Text("Update speed while Chat is open")
+            Spacer(Modifier.height(Gap.Item))
+            ChoiceRow(listOf(1 to "1s", 2 to "2s", 3 to "3s", 5 to "5s"), cfg.chatPollSec) {
+                set(cfg.copy(chatPollSec = it))
+            }
+            Text(chatSpeedNote(cfg.chatPollSec), Modifier.padding(top = Gap.Item),
+                style = MaterialTheme.typography.bodySmall, color = Dim)
+            Spacer(Modifier.height(Gap.Block))
+            Text("Slow down when idle")
+            Spacer(Modifier.height(Gap.Item))
+            ChoiceRow(listOf(5 to "5m", 10 to "10m", 30 to "30m", 0 to "Never"), cfg.chatIdleMin) {
+                set(cfg.copy(chatIdleMin = it))
+            }
+            Text(
+                if (cfg.chatIdleMin == 0) "Never slows down. Remember to close Chat when you're done."
+                else "After ${cfg.chatIdleMin} minutes with no new chat or typing, Chat checks every 5 s until something happens.",
+                Modifier.padding(top = Gap.Item), style = MaterialTheme.typography.bodySmall, color = Dim,
+            )
+        }
+
+        Panel {
             Text("App refresh", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(Gap.Block))
             ChoiceRow(listOf(5 to "5s", 10 to "10s", 30 to "30s", 60 to "1m"), cfg.uiRefreshSec) {
