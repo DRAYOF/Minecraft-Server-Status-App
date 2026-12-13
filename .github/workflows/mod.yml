@@ -1,9 +1,10 @@
 name: Build chat mod
-# Builds the Fabric client mod in /mod (Minecraft 26.3). The .jar is under the run's Artifacts.
+# Builds the Fabric client mod in /mod (Minecraft 26.3). The .jar is under the run's Artifacts,
+# named after the app version (versionName in app/app.gradle.kts), e.g. MC-Status-Chat-Mod-v2.2.jar
 on:
   workflow_dispatch:
   push:
-    paths: ["mod/**", ".github/workflows/mod.yml"]
+    paths: ["mod/**", "app/app.gradle.kts", ".github/workflows/mod.yml"]
 permissions:
   contents: read
 jobs:
@@ -16,10 +17,19 @@ jobs:
         with: { distribution: temurin, java-version: 25 }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "9.8.2" }
-      - run: gradle build --no-daemon
+      - name: Read app version
+        run: |
+          V=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' app/app.gradle.kts)
+          [ -n "$V" ] || { echo "::error::Couldn't read versionName from app/app.gradle.kts"; exit 1; }
+          echo "APP_VERSION=$V" >> "$GITHUB_ENV"
+      - run: gradle build --no-daemon -Pversion="$APP_VERSION"
         working-directory: mod
+      - name: Name jar with version
+        run: |
+          mkdir -p out
+          cp "mod/build/libs/mcstatus-chat-$APP_VERSION.jar" "out/MC-Status-Chat-Mod-v$APP_VERSION.jar"
       - uses: actions/upload-artifact@v4
         with:
-          name: mcstatus-chat-mod
-          path: mod/build/libs/mcstatus-chat-*.jar
+          name: MC-Status-Chat-Mod-v${{ env.APP_VERSION }}
+          path: out/MC-Status-Chat-Mod-v${{ env.APP_VERSION }}.jar
           if-no-files-found: error
