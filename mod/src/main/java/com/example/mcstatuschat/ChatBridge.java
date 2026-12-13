@@ -45,7 +45,10 @@ public final class ChatBridge implements ClientModInitializer {
 	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 	private static final Pattern LEGACY_CODES = Pattern.compile("§[0-9a-fk-orx]", Pattern.CASE_INSENSITIVE);
 
-	private static final long SEND_EVERY_MS = 3_000;     // batch new lines / check for app messages every 3 s
+	private static final long TICK_MS = 1_000;           // loop speed; how often we actually call depends on the case below
+	private static final long FAST_MS = 1_000;           // the app's Chat screen is open: check in every second
+	private static final long NORMAL_MS = 3_000;         // new chat lines, or sending allowed: every 3 s
+	private static final long SEND_EVERY_MS = 3_000;     // at most one app message sent in game every 3 s
 	private static final long HEARTBEAT_MS = 30_000;     // tell the app "game still open" this often
 	private static final int MAX_QUEUE = 300;            // drop the oldest lines if the tracker is unreachable for long
 	private static final int MAX_BATCH = 50;             // the tracker takes at most 50 lines per call
@@ -73,6 +76,7 @@ public final class ChatBridge implements ClientModInitializer {
 	private final ConcurrentLinkedQueue<Done> done = new ConcurrentLinkedQueue<>();
 	private long lastSent;
 	private long lastGameSend;
+	private volatile boolean watching;   // tracker says the app's Chat screen is open
 	/** App message ids already handled, so one is never sent twice. */
 	private final java.util.Set<Long> handled = java.util.Collections.newSetFromMap(new java.util.LinkedHashMap<>() {
 		@Override protected boolean removeEldestEntry(java.util.Map.Entry<Long, Boolean> e) { return size() > 200; }
@@ -110,7 +114,7 @@ public final class ChatBridge implements ClientModInitializer {
 			t.setDaemon(true);
 			return t;
 		});
-		loop.scheduleWithFixedDelay(this::tick, SEND_EVERY_MS, SEND_EVERY_MS, TimeUnit.MILLISECONDS);
+		loop.scheduleWithFixedDelay(this::tick, TICK_MS, TICK_MS, TimeUnit.MILLISECONDS);
 		LOG.info("MC Status chat bridge on ({}), sending to {}",
 			config.allow_send ? "app can send chat and commands" : "read-only", config.url);
 	}
@@ -130,10 +134,15 @@ public final class ChatBridge implements ClientModInitializer {
 			boolean left = leftServer;
 			String sv = server;
 			long now = System.currentTimeMillis();
-			// While in a server with sending allowed, check in every tick so app messages go out quickly.
-			boolean due = !queue.isEmpty() || !done.isEmpty() || left
-				|| (sv != null && (config.allow_send || now - lastSent >= HEARTBEAT_MS));
+			long since = now - lastSent;
+			boolean due;
+			if (left || !done.isEmpty()) due = since >= FAST_MS - 100;
+			else if (sv == null) due = !queue.isEmpty() && since >= NORMAL_MS;
+			else if (watching) due = since >= FAST_MS - 100;                 // Chat screen open: every second
+			else if (!queue.isEmpty() || config.allow_send) due = since >= NORMAL_MS - 100;
+			else due = since >= HEARTBEAT_MS;
 			if (!due) return;
+			lastSent = now;   // also on failure, so an unreachable tracker isn't hammered
 
 			List<Line> batch = new ArrayList<>();
 			for (Line l : queue) {
@@ -181,7 +190,6 @@ public final class ChatBridge implements ClientModInitializer {
 			for (int i = 0; i < results.size(); i++) done.poll();
 			handleOutbox(res.body(), sv);
 			if (left && sv == null) leftServer = false;
-			lastSent = now;
 			warned = false;
 		} catch (IOException | IllegalArgumentException e) {
 			warnOnce(e.toString());
@@ -200,7 +208,9 @@ public final class ChatBridge implements ClientModInitializer {
 		} catch (RuntimeException e) {
 			return;
 		}
-		if (r == null || !r.has("outbox") || !r.get("outbox").isJsonArray()) return;
+		if (r == null) return;
+		watching = r.has("watching") && r.get("watching").getAsBoolean();
+		if (!r.has("outbox") || !r.get("outbox").isJsonArray()) return;
 		JsonArray out = r.getAsJsonArray("outbox");
 		for (int i = 0; i < out.size(); i++) {
 			JsonObject o = out.get(i).getAsJsonObject();

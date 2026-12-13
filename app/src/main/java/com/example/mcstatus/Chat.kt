@@ -43,12 +43,15 @@ object ChatApi {
     /** No heartbeat for this long: the game is closed (the mod checks in every 30 s). */
     const val STALE_MS = 75_000L
     const val MAX_TEXT = 256
+    const val FAST_POLL_MS = 1_000L
+    const val SLOW_POLL_MS = 5_000L
+    const val IDLE_MS = 10 * 60_000L
 
     /** Lines newer than [after]. Throws with a plain-English message on failure. */
-    fun fetch(ctx: android.content.Context, after: Long): ChatPage {
+    fun fetch(ctx: android.content.Context, after: Long, fast: Boolean): ChatPage {
         val base = Cloud.url(ctx)
         val token = Cloud.token(ctx)
-        val r = JSONObject(Cloud.call("GET", "$base/api/chat?after=$after", token, null))
+        val r = JSONObject(Cloud.call("GET", "$base/api/chat?after=$after" + (if (fast) "&fast=1" else ""), token, null))
         val arr = r.optJSONArray("lines")
         val lines = (0 until (arr?.length() ?: 0)).map { i ->
             val o = arr!!.getJSONObject(i)
@@ -96,12 +99,18 @@ fun ChatScreen(onBack: () -> Unit) {
     var outbox by remember { mutableStateOf<List<OutMsg>>(emptyList()) }
     val scope = rememberCoroutineScope()
 
-    // Poll every 3 s while this screen is open (and only then).
-    LaunchedEffect(setUp) {
-        if (!setUp) return@LaunchedEffect
+    // Poll every second while this screen is open and the app is on screen (and only then).
+    // The tracker tells the mod the screen is open, so the mod also checks in every second.
+    // After 10 minutes with no new chat and no typing, slow down to every 5 s to save Cloudflare requests.
+    val fg by inForeground
+    var lastActivity by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(draft) { lastActivity = System.currentTimeMillis() }
+    LaunchedEffect(setUp, fg) {
+        if (!setUp || !fg) return@LaunchedEffect
         while (true) {
             val after = lines.lastOrNull()?.id ?: 0L
-            val page = withContext(Dispatchers.IO) { runCatching { ChatApi.fetch(ctx, after) } }
+            val fast = System.currentTimeMillis() - lastActivity <= ChatApi.IDLE_MS
+            val page = withContext(Dispatchers.IO) { runCatching { ChatApi.fetch(ctx, after, fast) } }
             page.onSuccess { p ->
                 error = null
                 game = p.game
@@ -112,12 +121,14 @@ fun ChatScreen(onBack: () -> Unit) {
                     val atEnd = lines.isEmpty() ||
                         (list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= lines.size - 2
                     lines.addAll(p.lines)
+                    lastActivity = System.currentTimeMillis()
                     if (lines.size > ChatApi.KEEP) lines.removeRange(0, lines.size - ChatApi.KEEP)
                     if (atEnd) list.scrollToItem(lines.size - 1)
                 }
             }.onFailure { e -> error = if (e is Exception) Cloud.explain(e) else e.toString() }
             loaded = true
-            delay(3_000L)
+            val idle = System.currentTimeMillis() - lastActivity > ChatApi.IDLE_MS
+            delay(if (idle) ChatApi.SLOW_POLL_MS else ChatApi.FAST_POLL_MS)
         }
     }
 

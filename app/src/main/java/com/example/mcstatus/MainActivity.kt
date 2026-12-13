@@ -78,7 +78,7 @@ private val BwScheme = darkColorScheme(
     outline = Color(0xFF5A5A5A), outlineVariant = LineColor,
 )
 
-private val inForeground = mutableStateOf(false)
+internal val inForeground = mutableStateOf(false)
 private val storeVersion = mutableIntStateOf(0)
 
 sealed interface UiState {
