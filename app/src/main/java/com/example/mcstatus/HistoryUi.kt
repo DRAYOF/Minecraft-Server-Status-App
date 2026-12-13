@@ -1,6 +1,17 @@
 package com.example.mcstatus
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.background
@@ -305,48 +316,79 @@ fun WeekBars(w: WeekStats) {
 }
 
 @Composable
-fun MemberCard(m: MemberStats, onMerge: () -> Unit, onSplit: () -> Unit) {
+fun MemberCard(m: MemberStats, onlineNow: Boolean, onMerge: () -> Unit, onSplit: () -> Unit) {
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
+    // Collapsed by default: tap the header to show the full stats. Remembered per member.
+    var expanded by rememberSaveable(m.name) { mutableStateOf(false) }
+    val chevron by animateFloatAsState(if (expanded) 180f else 0f, tween(CARD_ANIM_MS), label = "chevron")
     Panel {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { expanded = !expanded },
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    m.name, Modifier.weight(1f).padding(end = 8.dp), style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                if (onlineNow) OnlinePill()
+                Text(
+                    "▾", Modifier.padding(start = 10.dp).rotate(chevron),
+                    color = dim, fontSize = 16.sp,
+                )
+            }
             Text(
-                m.name, Modifier.weight(1f).padding(end = 8.dp), style = MaterialTheme.typography.titleMedium,
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                when {
+                    // The live check and the recorded session agree: show how long they've been on.
+                    onlineNow && m.online -> "Here since ${fmtWhen(m.lastStart)} (${fmtDur(m.lastEnd - m.lastStart)} so far)"
+                    // Seen by the live check but not recorded yet (recording off, or the next check will add it).
+                    onlineNow -> "Online now · previous visit ended ${fmtWhen(m.lastEnd)}"
+                    else -> "Last seen ${fmtWhen(m.lastEnd)} · stayed ${fmtDur(m.lastEnd - m.lastStart)}"
+                },
+                style = MaterialTheme.typography.bodySmall, color = dim,
             )
-            if (m.online) Text("● online now", style = MaterialTheme.typography.bodySmall, maxLines = 1)
         }
-        if (m.usernames.size > 1 || m.usernames.firstOrNull() != m.name)
-            Text("Usernames: " + m.usernames.joinToString(", "), style = MaterialTheme.typography.bodySmall, color = dim)
-        Text(
-            if (m.online) "Here since ${fmtWhen(m.lastStart)} (${fmtDur(m.lastEnd - m.lastStart)} so far)"
-            else "Last seen ${fmtWhen(m.lastEnd)} · stayed ${fmtDur(m.lastEnd - m.lastStart)}",
-            style = MaterialTheme.typography.bodySmall, color = dim,
-        )
-        Spacer(Modifier.height(8.dp))
-        // Shown from the first session: what happened per day comes first, then the overall numbers.
-        val w = m.week
-        val todaySessions = w.daySessions[w.today]
-        Stat("Today", "${fmtDur(w.dayMs[w.today])} · $todaySessions ${if (todaySessions == 1) "session" else "sessions"}")
-        val weekMs = w.dayMs.sum()
-        val weekSessions = w.daySessions.sum()
-        Stat("This week", "${fmtDur(weekMs)} · $weekSessions ${if (weekSessions == 1) "session" else "sessions"}")
-        Spacer(Modifier.height(10.dp))
-        WeekBars(w)
-        Spacer(Modifier.height(10.dp))
-        Text("All time", style = MaterialTheme.typography.labelLarge)
-        Stat("Total time", fmtDur(m.totalMs))
-        Stat("Sessions", m.sessions.toString())
-        Stat("Days played", m.activeDays.toString())
-        Stat("Per day played", "${fmtDur(m.totalMs / m.activeDays)} · " +
-            "%.1f sessions".format(m.sessions.toDouble() / m.activeDays))
-        Stat("Average session", fmtDur(m.totalMs / maxOf(m.sessions, 1)))
-        Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.End) {
-            if (m.usernames.size > 1 || m.usernames.firstOrNull() != m.name)
-                TextButton(onClick = onSplit) { Text("Split") }
-            TextButton(onClick = onMerge) { Text("Merge") }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(tween(CARD_ANIM_MS, easing = FastOutSlowInEasing), expandFrom = Alignment.Top) +
+                fadeIn(tween(CARD_ANIM_MS)),
+            exit = shrinkVertically(tween(CARD_ANIM_MS - 40, easing = FastOutSlowInEasing), shrinkTowards = Alignment.Top) +
+                fadeOut(tween(CARD_ANIM_MS - 80)),
+        ) {
+            Column {
+                if (m.usernames.size > 1 || m.usernames.firstOrNull() != m.name)
+                    Text("Usernames: " + m.usernames.joinToString(", "), style = MaterialTheme.typography.bodySmall, color = dim)
+                Spacer(Modifier.height(8.dp))
+                // What happened per day comes first, then the overall numbers.
+                val w = m.week
+                val todaySessions = w.daySessions[w.today]
+                Stat("Today", "${fmtDur(w.dayMs[w.today])} · $todaySessions ${if (todaySessions == 1) "session" else "sessions"}")
+                val weekMs = w.dayMs.sum()
+                val weekSessions = w.daySessions.sum()
+                Stat("This week", "${fmtDur(weekMs)} · $weekSessions ${if (weekSessions == 1) "session" else "sessions"}")
+                Spacer(Modifier.height(10.dp))
+                WeekBars(w)
+                Spacer(Modifier.height(10.dp))
+                Text("All time", style = MaterialTheme.typography.labelLarge)
+                Stat("Total time", fmtDur(m.totalMs))
+                Stat("Sessions", m.sessions.toString())
+                Stat("Days played", m.activeDays.toString())
+                Stat("Per day played", "${fmtDur(m.totalMs / m.activeDays)} · " +
+                    "%.1f sessions".format(m.sessions.toDouble() / m.activeDays))
+                Stat("Average session", fmtDur(m.totalMs / maxOf(m.sessions, 1)))
+                Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.End) {
+                    if (m.usernames.size > 1 || m.usernames.firstOrNull() != m.name)
+                        TextButton(onClick = onSplit) { Text("Split") }
+                    TextButton(onClick = onMerge) { Text("Merge") }
+                }
+            }
         }
     }
 }
+
+/** Open/close time for a player card: quick, but long enough to follow. */
+private const val CARD_ANIM_MS = 220
 
 /**
  * Picks which other members belong to the same person as [base], and the name to show for them.
@@ -415,12 +457,18 @@ fun MergeDialog(
 fun LazyListScope.historyItems(
     hist: History?,
     recording: Boolean,
-    status: ServerStatus?,
+    live: UiState?,
     onRecord: (Boolean) -> Unit,
     onClear: () -> Unit,
     onMerge: (MemberStats) -> Unit,
     onSplit: (MemberStats) -> Unit,
 ) {
+    val status = (live as? UiState.Ok)?.s
+    // One source of truth for "online now": the same live check the header uses. Online members first.
+    val members = hist?.members.orEmpty()
+        .map { it to isOnlineNow(it, live) }
+        .sortedWith(compareByDescending<Pair<MemberStats, Boolean>> { it.second }.thenByDescending { it.first.lastEnd })
+    val onlineCount = members.count { it.second }
     item {
         Panel {
             val dim = MaterialTheme.colorScheme.onSurfaceVariant
@@ -431,7 +479,8 @@ fun LazyListScope.historyItems(
                     Text(
                         (if (!recording) "Recording is off. " else "") +
                             if (since != null && hist != null)
-                                "Since ${fmtDay(since)} · ${hist.members.size} members · ${hist.sessionCount} sessions"
+                                "Since ${fmtDay(since)} · ${hist.members.size} members · ${hist.sessionCount} sessions" +
+                                    (if (onlineCount > 0) " · $onlineCount online now" else "")
                             else if (recording) "Waiting for the first player to be seen…"
                             else "",
                         style = MaterialTheme.typography.bodySmall, color = dim,
@@ -442,7 +491,7 @@ fun LazyListScope.historyItems(
             Spacer(Modifier.height(8.dp))
             Text(
                 "Times are measured at each check, so lengths are accurate to about your check interval. " +
-                    "Stats show from the first session. " +
+                    "Tap a player to see their stats. " +
                     "Use Merge to combine usernames that belong to the same person; switching between them counts as one session.",
                 style = MaterialTheme.typography.bodySmall, color = dim,
             )
@@ -463,5 +512,39 @@ fun LazyListScope.historyItems(
             }
         }
     }
-    if (hist != null) items(hist.members, key = { "m:" + it.name }) { MemberCard(it, { onMerge(it) }, { onSplit(it) }) }
+    items(members, key = { "m:" + it.first.name }) { (m, on) -> MemberCard(m, on, { onMerge(m) }, { onSplit(m) }) }
+}
+
+/**
+ * Whether a member is online right now, decided by the latest live check of the server (the same one
+ * the header shows), so the header and the player cards can never disagree. Recorded sessions (phone
+ * or cloud tracker) can lag by a few minutes after someone leaves, so they are only used when the
+ * live check can't tell: before the first check, or when the server hides some player names.
+ */
+fun isOnlineNow(m: MemberStats, live: UiState?): Boolean = when (live) {
+    null -> m.online
+    is UiState.Err -> false // server not answering: nobody is shown as online
+    is UiState.Ok -> {
+        val s = live.s
+        when {
+            m.usernames.any { u -> s.players.any { it.equals(u, ignoreCase = true) } } -> true
+            s.online == 0 -> false
+            s.fullPlayerList || s.players.size >= s.online -> false // full list and they're not on it
+            else -> m.online // only a sample of names: trust the recorded session
+        }
+    }
+}
+
+/** Small green "Online now" tag. */
+@Composable
+fun OnlinePill() {
+    Row(
+        Modifier.background(OnlineGreen.copy(alpha = 0.14f), RoundedCornerShape(10.dp))
+            .border(1.dp, OnlineGreen.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+            .padding(horizontal = 8.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(6.dp).background(OnlineGreen, RoundedCornerShape(3.dp)))
+        Text(" Online now", fontSize = 11.sp, color = OnlineGreen, maxLines = 1)
+    }
 }
