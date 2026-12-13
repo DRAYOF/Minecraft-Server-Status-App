@@ -231,9 +231,8 @@ fun ChatScreen(onBack: () -> Unit) {
 fun chatSpeedNote(sec: Int): String {
     val perHour = 2 * 3600 / sec
     val budget = 97_000                       // free plan 100,000 a day, minus the tracker's own checks
-    val fits = if (perHour * 24 <= budget) "so open chat all day fits the free plan."
-        else "so roughly ${budget / perHour} hours of open chat a day on the free plan."
-    return "Messages arrive in about $sec–${sec * 2} s. About ${"%,d".format(perHour)} Cloudflare requests an hour, $fits"
+    val fits = if (perHour * 24 <= budget) "fits all day" else "~${budget / perHour} h/day free"
+    return "${"%,d".format(perHour)} requests/h · $fits"
 }
 
 private fun short(s: String) = if (s.length <= 40) s else s.take(39) + "…"
