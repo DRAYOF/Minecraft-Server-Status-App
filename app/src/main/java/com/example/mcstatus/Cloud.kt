@@ -15,6 +15,9 @@ import java.net.URLEncoder
  * URL and token live in the "mc" prefs (so they are in backups). Sync status lives in "cloud" prefs,
  * so writing it doesn't wake the background watcher (which listens to "mc").
  */
+/** Requests the tracker counted today (UTC day) against the free daily limit. */
+data class CloudUsage(val today: Int, val yesterday: Int, val limit: Int, val resetsAt: Long)
+
 object Cloud {
     const val MAX_SERVERS = 6
     @Volatile private var lastTry = 0L
@@ -29,12 +32,23 @@ object Cloud {
     fun token(ctx: Context): String = ctx.getSharedPreferences("mc", 0).getString("cloud_token", "") ?: ""
     fun enabled(ctx: Context) = url(ctx).isNotBlank() && token(ctx).isNotBlank()
 
+    private fun key(ctx: Context) = url(ctx) + "|" + token(ctx).hashCode()
+    /** Set up AND has synced at least once with this address and token. Cloudflare-only options show only then. */
+    fun synced(ctx: Context) =
+        enabled(ctx) && ctx.getSharedPreferences("cloud", 0).getString("ok_key", null) == key(ctx)
+
     fun save(ctx: Context, url: String, token: String) {
         var u = url.trim().trimEnd('/')
         if (u.isNotEmpty() && !u.startsWith("http://") && !u.startsWith("https://")) u = "https://$u"
         ctx.getSharedPreferences("mc", 0).edit()
             .putString("cloud_url", u).putString("cloud_token", token.trim()).apply()
     }
+
+    /** Today's Cloudflare usage, or null if the tracker can't be reached. */
+    fun usage(ctx: Context): CloudUsage? = runCatching {
+        val r = JSONObject(call("GET", "${url(ctx)}/api/usage", token(ctx), null))
+        CloudUsage(r.optInt("today"), r.optInt("yesterday"), r.optInt("limit", 100_000), r.optLong("resetsAt"))
+    }.getOrNull()
 
     fun status(ctx: Context): String = ctx.getSharedPreferences("cloud", 0).getString("status", "") ?: ""
     private fun setStatus(ctx: Context, s: String) =
@@ -81,6 +95,7 @@ object Cloud {
             } while (r.optBoolean("more") && ++pages < 50)
             val time = TimeFmt.dateTime(System.currentTimeMillis())
             setStatus(ctx, (listOf("Synced $time. Watching ${watch.size} server(s).") + notes).joinToString("\n"))
+            ctx.getSharedPreferences("cloud", 0).edit().putString("ok_key", key(ctx)).apply()
             return changed
         } catch (e: Exception) {
             setStatus(ctx, "Sync failed: " + explain(e))

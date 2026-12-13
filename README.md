@@ -119,11 +119,20 @@ to average end time on that day of the week (sessions under 10 minutes are left 
 the clock so late nights work; bars past midnight wrap to the top). Tap a day for "Usually on Saturdays 14:00–17:30"
 and how many sessions it is based on. This replaces the single "Usually on" line.
 
-## Game chat in the app (read-only)
+## Game chat in the app (read and reply)
 
 Read the in-game chat of a server on your phone. A small **client-side** Fabric mod (folder `mod/`, Minecraft 26.3)
 copies every chat line you see to your Playtime tracker; the app's **Chat** screen reads it from there.
-No server admin access or server plugin is needed. It never types or sends anything in game.
+No server admin access or server plugin is needed.
+
+**Replying (optional):** with `"allow_send": true` in the mod's config, chat lines and `/commands` typed in the
+app's reply box are sent in game as you. Limits: one message every 3 seconds, 256 characters, only to the server
+the game is on, and a message the game doesn't pick up within 1 minute is dropped. Nothing else is ever done
+in game (no movement or clicking). Check your server's rules about chatting while away.
+
+**Speed (Settings > Game chat):** while the Chat screen is open (and used recently) the app and the mod both check
+at the chosen speed (1, 2, 3 or 5 s; default 1 s). After the chosen idle time the app slows to every 5 s. Otherwise the mod checks every 3 s (30 s when idle and
+read-only) and the app slows to every 5 s.
 
 It only works while Minecraft is open on your PC and joined to the server. The Chat screen says
 "Game connected", "Minecraft open, not in a server" or "Game not running".
@@ -134,9 +143,9 @@ It only works while Minecraft is open on your PC and joined to the server. The C
 3. Install Fabric Loader for 26.3, then put the `.jar` and **Fabric API** (for 26.3) into `.minecraft/mods`.
 4. Start Minecraft once. It creates `.minecraft/config/mcstatus-chat.json`. Close the game and edit it:
    ```json
-   { "enabled": true, "url": "https://mc-status-tracker.NAME.workers.dev", "token": "same token as in the app" }
+   { "enabled": true, "allow_send": true, "url": "https://mc-status-tracker.NAME.workers.dev", "token": "same token as in the app" }
    ```
-5. Start Minecraft and join the server. Open the app > **Chat**.
+5. Start Minecraft and join the server. Open the app > **Chat**. Leave `allow_send` false for read-only.
 
 The tracker keeps the newest 500 lines. Single-player chat is never sent. The token stays only in that
 config file on your PC; never commit it.

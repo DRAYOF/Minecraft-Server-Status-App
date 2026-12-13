@@ -10,6 +10,7 @@ import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.network.chat.Component;
 import org.slf4j.Logger;
@@ -34,16 +35,20 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 
 /**
- * Read-only chat bridge: every chat line you see on a multiplayer server is sent to your
- * MC Status tracker (Cloudflare Worker), so the MC Status app can show it.
- * Nothing is ever typed or sent in game.
+ * Chat bridge: every chat line you see on a multiplayer server is sent to your MC Status tracker
+ * (Cloudflare Worker), so the MC Status app can show it. If "allow_send" is true in the config,
+ * chat lines and /commands typed in the app are sent in game as you (one every 3 s at most).
+ * Nothing else is ever done in game: no movement, no clicking.
  */
 public final class ChatBridge implements ClientModInitializer {
 	private static final Logger LOG = LoggerFactory.getLogger("mcstatus-chat");
 	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 	private static final Pattern LEGACY_CODES = Pattern.compile("§[0-9a-fk-orx]", Pattern.CASE_INSENSITIVE);
 
-	private static final long SEND_EVERY_MS = 2_000;     // batch new lines every 2 s
+	private static final long TICK_MS = 1_000;           // loop speed; how often we actually call depends on the case below
+	private static final long FAST_MS = 1_000;           // the app's Chat screen is open: check in every second
+	private static final long NORMAL_MS = 3_000;         // new chat lines, or sending allowed: every 3 s
+	private static final long SEND_EVERY_MS = 3_000;     // at most one app message sent in game every 3 s
 	private static final long HEARTBEAT_MS = 30_000;     // tell the app "game still open" this often
 	private static final int MAX_QUEUE = 300;            // drop the oldest lines if the tracker is unreachable for long
 	private static final int MAX_BATCH = 50;             // the tracker takes at most 50 lines per call
@@ -52,11 +57,14 @@ public final class ChatBridge implements ClientModInitializer {
 	/** Settings file: .minecraft/config/mcstatus-chat.json */
 	static final class Config {
 		boolean enabled = true;
+		/** Let the app send chat and /commands as you. Off unless you turn it on here. */
+		boolean allow_send = false;
 		String url = "https://your-tracker.workers.dev";
 		String token = "paste the same token as in the app's Playtime tracker settings";
 	}
 
 	private record Line(long t, String from, String text) {}
+	private record Done(long id, boolean ok, String note) {}
 
 	private final ConcurrentLinkedQueue<Line> queue = new ConcurrentLinkedQueue<>();
 	private final AtomicInteger queued = new AtomicInteger();
@@ -65,7 +73,15 @@ public final class ChatBridge implements ClientModInitializer {
 	private volatile String server;   // "host:port" while in a multiplayer server, else null
 	private volatile String player;
 	private volatile boolean leftServer;
+	private final ConcurrentLinkedQueue<Done> done = new ConcurrentLinkedQueue<>();
 	private long lastSent;
+	private long lastGameSend;
+	private volatile boolean watching;   // tracker says the app's Chat screen is open
+	private volatile long watchEvery = FAST_MS;  // how often the app asked us to check in (its Settings)
+	/** App message ids already handled, so one is never sent twice. */
+	private final java.util.Set<Long> handled = java.util.Collections.newSetFromMap(new java.util.LinkedHashMap<>() {
+		@Override protected boolean removeEldestEntry(java.util.Map.Entry<Long, Boolean> e) { return size() > 200; }
+	});
 	private boolean warned;
 
 	@Override
@@ -78,7 +94,7 @@ public final class ChatBridge implements ClientModInitializer {
 
 		ClientPlayConnectionEvents.JOIN.register((listener, sender, client) -> {
 			ServerData data = client.getCurrentServer();
-			server = data == null ? null : data.ip;        // null = single player: never forwarded
+			server = data == null ? null : data.ip.strip().toLowerCase(java.util.Locale.ROOT); // null = single player: never forwarded
 			player = client.getUser().getName();
 		});
 		ClientPlayConnectionEvents.DISCONNECT.register((listener, client) -> {
@@ -99,8 +115,9 @@ public final class ChatBridge implements ClientModInitializer {
 			t.setDaemon(true);
 			return t;
 		});
-		loop.scheduleWithFixedDelay(this::tick, SEND_EVERY_MS, SEND_EVERY_MS, TimeUnit.MILLISECONDS);
-		LOG.info("MC Status chat bridge on (read-only), sending to {}", config.url);
+		loop.scheduleWithFixedDelay(this::tick, TICK_MS, TICK_MS, TimeUnit.MILLISECONDS);
+		LOG.info("MC Status chat bridge on ({}), sending to {}",
+			config.allow_send ? "app can send chat and commands" : "read-only", config.url);
 	}
 
 	private void add(Component message, GameProfile sender) {
@@ -118,8 +135,15 @@ public final class ChatBridge implements ClientModInitializer {
 			boolean left = leftServer;
 			String sv = server;
 			long now = System.currentTimeMillis();
-			boolean due = !queue.isEmpty() || left || (sv != null && now - lastSent >= HEARTBEAT_MS);
+			long since = now - lastSent;
+			boolean due;
+			if (left || !done.isEmpty()) due = since >= FAST_MS - 100;
+			else if (sv == null) due = !queue.isEmpty() && since >= NORMAL_MS;
+			else if (watching) due = since >= watchEvery - 100;              // Chat screen open: the app's speed
+			else if (!queue.isEmpty() || config.allow_send) due = since >= NORMAL_MS - 100;
+			else due = since >= HEARTBEAT_MS;
 			if (!due) return;
+			lastSent = now;   // also on failure, so an unreachable tracker isn't hammered
 
 			List<Line> batch = new ArrayList<>();
 			for (Line l : queue) {
@@ -138,6 +162,17 @@ public final class ChatBridge implements ClientModInitializer {
 				lines.add(o);
 			}
 			body.add("lines", lines);
+			List<Done> results = new ArrayList<>();
+			for (Done d : done) results.add(d);
+			JsonArray doneArr = new JsonArray();
+			for (Done d : results) {
+				JsonObject o = new JsonObject();
+				o.addProperty("id", d.id());
+				o.addProperty("ok", d.ok());
+				o.addProperty("note", d.note());
+				doneArr.add(o);
+			}
+			body.add("done", doneArr);
 
 			HttpRequest req = HttpRequest.newBuilder(URI.create(stripSlash(config.url) + "/api/chat"))
 				.timeout(Duration.ofSeconds(15))
@@ -153,8 +188,9 @@ public final class ChatBridge implements ClientModInitializer {
 			for (int i = 0; i < batch.size(); i++) {      // remove only what was delivered
 				if (queue.poll() != null) queued.decrementAndGet();
 			}
+			for (int i = 0; i < results.size(); i++) done.poll();
+			handleOutbox(res.body(), sv);
 			if (left && sv == null) leftServer = false;
-			lastSent = now;
 			warned = false;
 		} catch (IOException | IllegalArgumentException e) {
 			warnOnce(e.toString());
@@ -162,6 +198,60 @@ public final class ChatBridge implements ClientModInitializer {
 			Thread.currentThread().interrupt();
 		} catch (RuntimeException e) {
 			warnOnce(e.toString());
+		}
+	}
+
+	/** Sends at most one app message per tick (so at most one every 3 s), on the game thread. */
+	private void handleOutbox(String responseBody, String sv) {
+		JsonObject r;
+		try {
+			r = GSON.fromJson(responseBody, JsonObject.class);
+		} catch (RuntimeException e) {
+			return;
+		}
+		if (r == null) return;
+		watching = r.has("watching") && r.get("watching").getAsBoolean();
+		if (watching && r.has("every") && !r.get("every").isJsonNull())
+			watchEvery = Math.max(1_000, Math.min(10_000, r.get("every").getAsLong()));
+		if (!r.has("outbox") || !r.get("outbox").isJsonArray()) return;
+		JsonArray out = r.getAsJsonArray("outbox");
+		for (int i = 0; i < out.size(); i++) {
+			JsonObject o = out.get(i).getAsJsonObject();
+			long id = o.get("id").getAsLong();
+			if (handled.contains(id)) continue;
+			String text = o.has("text") ? o.get("text").getAsString() : "";
+			String target = o.has("server") ? o.get("server").getAsString() : "";
+			if (!config.allow_send) {
+				handled.add(id);
+				done.add(new Done(id, false, "Sending is off. Set allow_send to true in config/mcstatus-chat.json"));
+				continue;
+			}
+			if (sv == null || !sv.equals(target)) {
+				handled.add(id);
+				done.add(new Done(id, false, "The game isn't in that server"));
+				continue;
+			}
+			if (System.currentTimeMillis() - lastGameSend < SEND_EVERY_MS - 200) return; // next tick
+			lastGameSend = System.currentTimeMillis();
+			handled.add(id);
+			Minecraft client = Minecraft.getInstance();
+			client.execute(() -> {
+				ClientPacketListener conn = client.getConnection();
+				if (conn == null || client.player == null) {
+					done.add(new Done(id, false, "The game isn't in a server"));
+					return;
+				}
+				String clean = text.replaceAll("§.", "").replaceAll("[\\p{Cntrl}§]", "").strip();
+				if (clean.length() > 256) clean = clean.substring(0, 256);
+				if (clean.isEmpty() || clean.equals("/")) {
+					done.add(new Done(id, false, "Empty message"));
+					return;
+				}
+				if (clean.startsWith("/")) conn.sendCommand(clean.substring(1));
+				else conn.sendChat(clean);
+				done.add(new Done(id, true, null));
+			});
+			return; // one per tick
 		}
 	}
 

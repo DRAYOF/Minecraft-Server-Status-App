@@ -78,7 +78,7 @@ private val BwScheme = darkColorScheme(
     outline = Color(0xFF5A5A5A), outlineVariant = LineColor,
 )
 
-private val inForeground = mutableStateOf(false)
+internal val inForeground = mutableStateOf(false)
 private val storeVersion = mutableIntStateOf(0)
 
 sealed interface UiState {
@@ -301,7 +301,7 @@ fun App() {
                     Text(if (refreshing) "Refreshing…" else "↻ Refresh")
                 }
                 TextButton(onClick = { showSettings = true }) { Text("Settings") }
-                TextButton(onClick = { showChat = true }) { Text("Chat") }
+                if (Cloud.synced(ctx)) TextButton(onClick = { showChat = true }) { Text("Chat") }
             }
             if (servers.isEmpty()) Text("No servers yet.", color = Dim)
             LazyColumn(verticalArrangement = Arrangement.spacedBy(Gap.Card)) {
@@ -594,6 +594,8 @@ fun SettingsScreen(onBack: () -> Unit) {
     val ctx = LocalContext.current
     var cfg by remember { mutableStateOf(SettingsStore.load(ctx)) }
     fun set(n: AppSettings) { cfg = n; SettingsStore.save(ctx, n) }
+    // Cloudflare-only options (Game chat, Cloud only in Battery Saver) show only once the tracker has synced.
+    var cloudOn by remember { mutableStateOf(Cloud.synced(ctx)) }
     fun ignoring() = (ctx.getSystemService(Context.POWER_SERVICE) as PowerManager)
         .isIgnoringBatteryOptimizations(ctx.packageName)
     var unrestricted by remember { mutableStateOf(ignoring()) }
@@ -665,6 +667,13 @@ fun SettingsScreen(onBack: () -> Unit) {
         }
         Text("SETTINGS", style = MaterialTheme.typography.titleMedium, letterSpacing = 3.sp)
 
+        if (cloudOn) {
+            val usage by produceState<Pair<Boolean, CloudUsage?>>(false to null, cloudOn) {
+                value = true to withContext(Dispatchers.IO) { Cloud.usage(ctx) }
+            }
+            UsagePanel(usage.second, loaded = usage.first)
+        }
+
         Panel {
             Text("Notifications", style = MaterialTheme.typography.titleMedium)
             ToggleRow("Player joined", null, cfg.notifyJoin) {
@@ -715,6 +724,24 @@ fun SettingsScreen(onBack: () -> Unit) {
             }
         }
 
+        if (cloudOn) Panel {
+            Text("Game chat", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(Gap.Block))
+            Text("Speed")
+            Spacer(Modifier.height(Gap.Item))
+            ChoiceRow(listOf(1 to "1s", 2 to "2s", 3 to "3s", 5 to "5s"), cfg.chatPollSec) {
+                set(cfg.copy(chatPollSec = it))
+            }
+            Text(chatSpeedNote(cfg.chatPollSec), Modifier.padding(top = Gap.Item),
+                style = MaterialTheme.typography.bodySmall, color = Dim)
+            Spacer(Modifier.height(Gap.Block))
+            Text("Slow down after")
+            Spacer(Modifier.height(Gap.Item))
+            ChoiceRow(listOf(5 to "5m", 10 to "10m", 30 to "30m", 0 to "Never"), cfg.chatIdleMin) {
+                set(cfg.copy(chatIdleMin = it))
+            }
+        }
+
         Panel {
             Text("App refresh", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(Gap.Block))
@@ -746,12 +773,9 @@ fun SettingsScreen(onBack: () -> Unit) {
             ToggleRow("Wi-Fi only", null, cfg.wifiOnly) {
                 set(cfg.copy(wifiOnly = it))
             }
-            ToggleRow(
+            if (cloudOn) ToggleRow(
                 "Cloud only in Battery Saver",
-                if (Cloud.enabled(ctx))
-                    "Tracker records instead"
-                else
-                    "Needs the tracker below",
+                "Tracker records instead",
                 cfg.slowOnSaver,
             ) { set(cfg.copy(slowOnSaver = it)) }
         }
@@ -784,13 +808,14 @@ fun SettingsScreen(onBack: () -> Unit) {
                         scope.launch {
                             withContext(Dispatchers.IO) { runCatching { Cloud.sync(ctx) } }
                             cStatus = Cloud.status(ctx)
+                            cloudOn = Cloud.synced(ctx)
                             cBusy = false
                         }
                     },
                     enabled = !cBusy && cUrl.isNotBlank() && cToken.isNotBlank(), modifier = Modifier.weight(1f),
                 ) { Text(if (cBusy) "Syncing…" else "Save & sync") }
                 if (Cloud.enabled(ctx)) OutlinedButton(
-                    onClick = { Cloud.save(ctx, "", ""); cUrl = ""; cToken = ""; cStatus = "Tracker off." },
+                    onClick = { Cloud.save(ctx, "", ""); cUrl = ""; cToken = ""; cStatus = "Tracker off."; cloudOn = false },
                     enabled = !cBusy, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, LineColor),
                 ) { Text("Turn off") }
             }
@@ -879,6 +904,39 @@ fun SettingsScreen(onBack: () -> Unit) {
     }
 }
 
+
+/** Today's Cloudflare requests against the free daily limit (counted by the tracker itself). */
+@Composable
+fun UsagePanel(u: CloudUsage?, loaded: Boolean) {
+    Panel {
+        val pct = if (u == null || u.limit <= 0) 0 else (u.today * 100L / u.limit).toInt()
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("Cloudflare today", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            if (u != null) Text("$pct%", color = Dim)
+        }
+        Spacer(Modifier.height(Gap.Block))
+        if (u != null) UsageBody(u, pct)
+        else Text(if (loaded) "Not available. Re-run Deploy playtime tracker." else "Loading…", color = Dim)
+    }
+}
+
+@Composable
+private fun UsageBody(u: CloudUsage, pct: Int) {
+    Column {
+        Text("${"%,d".format(u.today)} / ${"%,d".format(u.limit)}")
+        Spacer(Modifier.height(Gap.Item))
+        Box(Modifier.fillMaxWidth().height(8.dp).background(Color(0xFF262626), RoundedCornerShape(4.dp))) {
+            Box(
+                Modifier.fillMaxWidth((u.today.toFloat() / u.limit).coerceIn(0f, 1f)).height(8.dp)
+                    .background(if (pct >= 80) Color(0xFFFF8A3D) else White, RoundedCornerShape(4.dp))
+            )
+        }
+        val c = java.util.Calendar.getInstance().apply { timeInMillis = u.resetsAt }
+        val reset = TimeFmt.clock(c.get(java.util.Calendar.HOUR_OF_DAY) * 60 + c.get(java.util.Calendar.MINUTE))
+        Text("Resets $reset · Yesterday ${"%,d".format(u.yesterday)}", Modifier.padding(top = Gap.Item),
+            style = MaterialTheme.typography.bodySmall, color = Dim)
+    }
+}
 
 @Composable
 fun ChoiceRow(options: List<Pair<Int, String>>, selected: Int, onPick: (Int) -> Unit) {

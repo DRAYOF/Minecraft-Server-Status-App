@@ -8,7 +8,12 @@
 //   GET  /api/sessions      -> sessions changed since ?cursor=..., plus every session still open
 //   POST /api/chat          -> from the Minecraft client mod: {"server","player","lines":[{"t","from","text"}]}
 //                              (empty lines = "game still running" heartbeat)
-//   GET  /api/chat          -> chat lines with id > ?after=..., plus when the game last checked in
+//                              plus "done":[{"id","ok","note"}] for app messages it handled.
+//                              Answers with "outbox": app messages waiting to be sent in game.
+//   GET  /api/chat          -> chat lines with id > ?after=..., when the game last checked in, recent app messages
+//                              (?fast=1: the Chat screen is open and active, so the mod checks in every second)
+//   POST /api/chat/send     -> from the app: {"text","server"}: a chat line or /command to send as the player
+//   GET  /api/usage         -> Durable Object requests counted today and yesterday (UTC days), for the app's monitor
 import { connect } from "cloudflare:sockets";
 import { DurableObject } from "cloudflare:workers";
 
@@ -20,6 +25,14 @@ const PARTIAL_GAP_MS = 10 * 60_000; // partial player list: unseen this long cou
 const KEEP_MS = 400 * 86_400_000;   // keep a bit over a year of sessions
 const PAGE = 2000;
 const CHAT_KEEP = 500;              // keep the newest chat lines only
+const OUT_MAX_TEXT = 256;           // Minecraft's own chat limit
+const OUT_EXPIRE_MS = 60_000;       // an app message not sent within a minute is dropped
+const OUT_MAX_PENDING = 5;          // stop the app from piling up messages
+const OUT_KEEP = 50;
+const WATCH_MS = 15_000;            // app polled within this long: the Chat screen is open, the mod goes fast
+const TOUCH_MS = 5_000;
+const DAILY_LIMIT = 100_000;        // free plan: Durable Object (and Worker) requests per day, resets 00:00 UTC
+const USAGE_FLUSH = 25;             // save the request count every 25 requests (or each minute) to save row writes             // refresh "last seen" times at most this often (saves row writes)
 const CHAT_MAX_BATCH = 50;          // lines per POST from the mod
 const CHAT_MAX_TEXT = 1024;         // characters per line
 
@@ -159,12 +172,51 @@ export class Tracker extends DurableObject {
       CREATE TABLE IF NOT EXISTS chat (
         id INTEGER PRIMARY KEY AUTOINCREMENT, t INTEGER NOT NULL, server TEXT, sender TEXT, text TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS chat_game (k INTEGER PRIMARY KEY CHECK (k = 1), seen INTEGER, server TEXT, player TEXT);
+      CREATE TABLE IF NOT EXISTS chat_out (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, t INTEGER NOT NULL, server TEXT NOT NULL, text TEXT NOT NULL,
+        status TEXT NOT NULL, done_t INTEGER, note TEXT);
+      CREATE INDEX IF NOT EXISTS idx_out_status ON chat_out(status, id);
     `);
+    this.sql.exec("CREATE TABLE IF NOT EXISTS usage (day TEXT PRIMARY KEY, requests INTEGER NOT NULL)");
+    this.usageDay = null; this.usagePending = 0; this.usageFlushed = 0;
+    const gcols = this.sql.exec("PRAGMA table_info(chat_game)").toArray().map((c) => c.name);
+    if (!gcols.includes("app_seen")) this.sql.exec("ALTER TABLE chat_game ADD COLUMN app_seen INTEGER");
+    if (!gcols.includes("app_every")) this.sql.exec("ALTER TABLE chat_game ADD COLUMN app_every INTEGER");
   }
 
   // ---------- game chat ----------
 
+  // ---------- daily usage (every RPC call into this object is one billed request) ----------
+
+  bump(now = Date.now()) {
+    const day = new Date(now).toISOString().slice(0, 10);
+    if (this.usageDay && this.usageDay !== day) this.flushUsage(now);
+    this.usageDay = day;
+    this.usagePending++;
+    if (this.usagePending >= USAGE_FLUSH || now - this.usageFlushed >= 60_000) this.flushUsage(now);
+  }
+
+  flushUsage(now) {
+    if (!this.usagePending || !this.usageDay) return;
+    this.sql.exec("INSERT INTO usage(day, requests) VALUES(?,?) ON CONFLICT(day) DO UPDATE SET requests = requests + excluded.requests",
+      this.usageDay, this.usagePending);
+    this.sql.exec("DELETE FROM usage WHERE day < ?", new Date(now - 30 * 86_400_000).toISOString().slice(0, 10));
+    this.usagePending = 0;
+    this.usageFlushed = now;
+  }
+
+  usage(now) {
+    this.bump(now);
+    const today = new Date(now).toISOString().slice(0, 10);
+    const yest = new Date(now - 86_400_000).toISOString().slice(0, 10);
+    const get = (d) => (this.sql.exec("SELECT requests FROM usage WHERE day=?", d).toArray()[0] || { requests: 0 }).requests
+      + (this.usageDay === d ? this.usagePending : 0);
+    const reset = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate() + 1);
+    return { today: get(today), yesterday: get(yest), limit: DAILY_LIMIT, resetsAt: reset, now };
+  }
+
   chatPost(body, now) {
+    this.bump(now);
     const server = String((body && body.server) || "").slice(0, 255) || null;
     const player = String((body && body.player) || "").slice(0, 32) || null;
     const lines = Array.isArray(body && body.lines) ? body.lines.slice(-CHAT_MAX_BATCH) : [];
@@ -175,42 +227,92 @@ export class Tracker extends DurableObject {
       const sender = l.from ? String(l.from).slice(0, 32) : null;
       this.sql.exec("INSERT INTO chat(t, server, sender, text) VALUES(?,?,?,?)", t, server, sender, text);
     }
-    this.sql.exec(
+    const g = this.sql.exec("SELECT seen, server, player, app_seen, app_every FROM chat_game WHERE k=1").toArray()[0];
+    if (!g || g.server !== server || g.player !== player || now - (g.seen || 0) >= TOUCH_MS) this.sql.exec(
       "INSERT INTO chat_game(k, seen, server, player) VALUES(1,?,?,?) " +
       "ON CONFLICT(k) DO UPDATE SET seen=excluded.seen, server=excluded.server, player=excluded.player",
       now, server, player);
+    const watching = !!(g && g.app_seen && now - g.app_seen < WATCH_MS);
     // Trim to the newest CHAT_KEEP lines by message number: reads only the rows it deletes, not all 500.
     if (lines.length) {
       const top = this.sql.exec("SELECT MAX(id) AS m FROM chat").one().m || 0;
       if (top > CHAT_KEEP) this.sql.exec("DELETE FROM chat WHERE id <= ?", top - CHAT_KEEP);
     }
-    return { ok: true };
+    // Results for app messages the mod handled.
+    const done = Array.isArray(body && body.done) ? body.done.slice(0, 20) : [];
+    for (const d of done) {
+      if (!d || !Number.isInteger(d.id)) continue;
+      this.sql.exec("UPDATE chat_out SET status=?, done_t=?, note=? WHERE id=? AND status='pending'",
+        d.ok ? "sent" : "failed", now, d.note ? String(d.note).slice(0, 200) : null, d.id);
+    }
+    this.expireOut(now);
+    const outbox = this.sql.exec(
+      "SELECT id, server, text FROM chat_out WHERE status='pending' ORDER BY id LIMIT ?", OUT_MAX_PENDING).toArray();
+    return { ok: true, outbox, watching, every: watching ? g.app_every || 1000 : null };
   }
 
-  chatGet(after, now) {
+  expireOut(now) {
+    this.sql.exec("UPDATE chat_out SET status='expired', done_t=? WHERE status='pending' AND t < ?", now, now - OUT_EXPIRE_MS);
+  }
+
+  /** A chat line or /command from the app, to be sent in game by the mod. */
+  chatSend(body, now) {
+    this.bump(now);
+    // Drop control characters and the section sign: Minecraft kicks players who send them.
+    const text = String((body && body.text) || "").replace(/\u00a7./g, "").replace(/[\u0000-\u001f\u007f\u00a7]/g, "").trim();
+    const server = String((body && body.server) || "").trim().toLowerCase().slice(0, 255);
+    if (!text) return { error: "Type a message first." };
+    if (text.length > OUT_MAX_TEXT) return { error: `Messages can be at most ${OUT_MAX_TEXT} characters.` };
+    if (!server) return { error: "The game isn't in a server right now." };
+    this.expireOut(now);
+    const pending = this.sql.exec("SELECT COUNT(*) AS n FROM chat_out WHERE status='pending'").one().n;
+    if (pending >= OUT_MAX_PENDING) return { error: "Still sending your earlier messages. Wait a moment." };
+    this.sql.exec("INSERT INTO chat_out(t, server, text, status) VALUES(?,?,?,'pending')", now, server, text);
+    const top = this.sql.exec("SELECT MAX(id) AS m FROM chat_out").one().m || 0;
+    if (top > OUT_KEEP) this.sql.exec("DELETE FROM chat_out WHERE id <= ?", top - OUT_KEEP);
+    return { ok: true, id: top };
+  }
+
+  chatGet(after, now, fast, every) {
+    this.bump(now);
     const a = Number(after) || 0;
     const lines = this.sql.exec(
       "SELECT id, t, server, sender, text FROM chat WHERE id > ? ORDER BY id DESC LIMIT ?", a, CHAT_KEEP)
       .toArray().reverse()
       .map((r) => ({ id: r.id, t: r.t, server: r.server, from: r.sender, text: r.text }));
-    const g = this.sql.exec("SELECT seen, server, player FROM chat_game WHERE k=1").toArray()[0] || null;
-    return { now, lines, game: g ? { seen: g.seen, server: g.server, player: g.player } : null };
+    const g = this.sql.exec("SELECT seen, server, player, app_seen, app_every FROM chat_game WHERE k=1").toArray()[0] || null;
+    const ev = Math.min(10_000, Math.max(1_000, Number(every) || 1_000));
+    // Tell the mod the Chat screen is open, so it checks in every second.
+    if (fast && !g) this.sql.exec("INSERT INTO chat_game(k, app_seen, app_every) VALUES(1,?,?)", now, ev);
+    else if (fast && (now - (g.app_seen || 0) >= TOUCH_MS || g.app_every !== ev))
+      this.sql.exec("UPDATE chat_game SET app_seen=?, app_every=? WHERE k=1", now, ev);
+    this.expireOut(now);
+    const outbox = this.sql.exec(
+      "SELECT id, t, text, status, done_t, note FROM chat_out ORDER BY id DESC LIMIT 5").toArray()
+      .map((r) => ({ id: r.id, t: r.t, text: r.text, status: r.status, doneT: r.done_t, note: r.note }));
+    return { now, lines, game: g && g.seen ? { seen: g.seen, server: g.server, player: g.player } : null, outbox };
   }
 
   list() {
+    this.bump();
+    return this.listAll();
+  }
+
+  listAll() {
     return this.sql.exec("SELECT address FROM servers ORDER BY address").toArray().map((r) => r.address);
   }
 
   setServers(addresses) {
+    this.bump();
     const want = new Set(addresses);
     const seq = this.nextSeq();
-    for (const a of this.list()) {
+    for (const a of this.listAll()) {
       if (want.has(a)) continue;
       this.closeAll(a, this.server(a), seq);
       this.sql.exec("DELETE FROM servers WHERE address=?", a);
     }
     for (const a of want) this.sql.exec("INSERT OR IGNORE INTO servers(address) VALUES(?)", a);
-    return this.list();
+    return this.listAll();
   }
 
   server(a) {
@@ -237,6 +339,7 @@ export class Tracker extends DurableObject {
 
   /** Called by the cron once a minute with one result per server. */
   record(results, now) {
+    this.bump(now);
     const seq = this.nextSeq();
     for (const r of results) {
       const sv = this.server(r.address);
@@ -283,6 +386,7 @@ export class Tracker extends DurableObject {
 
   /** Sessions changed after the cursor ("seq.id"), plus all open ones with their current end time. */
   sessions(cursor) {
+    this.bump();
     const [cs, ci] = String(cursor || "0.0").split(".").map((x) => Number(x) || 0);
     const servers = new Map(this.sql.exec("SELECT * FROM servers").toArray().map((s) => [s.address, s]));
     const rows = this.sql.exec(
@@ -345,8 +449,16 @@ export default {
       if (!body) return json({ error: "Send JSON." }, 400);
       return json(await stub(env).chatPost(body, Date.now()));
     }
+    if (url.pathname === "/api/usage" && req.method === "GET")
+      return json(await stub(env).usage(Date.now()));
+    if (url.pathname === "/api/chat/send" && req.method === "POST") {
+      const body = await req.json().catch(() => null);
+      const r = await stub(env).chatSend(body, Date.now());
+      return json(r, r.error ? 400 : 200);
+    }
     if (url.pathname === "/api/chat" && req.method === "GET")
-      return json(await stub(env).chatGet(url.searchParams.get("after"), Date.now()));
+      return json(await stub(env).chatGet(url.searchParams.get("after"), Date.now(),
+        url.searchParams.get("fast") === "1", url.searchParams.get("every")));
     return json({ error: "Not found" }, 404);
   },
 
