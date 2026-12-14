@@ -1,6 +1,14 @@
 package com.example.mcstatus
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.ui.composed
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
@@ -94,16 +102,16 @@ private fun DetailRow(k: String, v: String) = InfoRow(k, AnnotatedString(v), ver
  * enough data exists. Tapping a day shows that day's total and the weekday average underneath.
  */
 @Composable
-fun WeekBars(w: WeekStats) {
+private fun WeekBars(w: WeekStats, title: String, onHold: () -> Unit) = Column {
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
-    var sel by remember(w.dayStarts[0]) { mutableStateOf(w.today) }
+    var sel by remember(w.dayStarts[0]) { mutableStateOf(w.today.coerceIn(0, 6)) }
     val avg = w.avgMs
     // Round the top of the scale up to a whole hour so the label is tidy.
     val peak = maxOf(w.dayMs.maxOrNull() ?: 0L, avg?.maxOrNull() ?: 0L)
     val topH = maxOf(1L, (peak + 3_599_999L) / 3_600_000L)
     val top = topH * 3_600_000f
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("This week", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
         LegendChip(Color.White.copy(alpha = 0.85f), 10.dp, "Played")
         if (avg != null) { Spacer(Modifier.width(6.dp)); LegendChip(AvgOrange, 6.dp, "Average") }
     }
@@ -123,7 +131,10 @@ fun WeekBars(w: WeekStats) {
         Column(Modifier.weight(1f)) {
             Canvas(
                 Modifier.fillMaxWidth().height(chartH + headroom).pointerInput(w) {
-                    detectTapGestures { o -> sel = (o.x / (size.width / 7f)).toInt().coerceIn(0, 6) }
+                    detectTapGestures(
+                        onLongPress = { onHold() },
+                        onTap = { o -> sel = (o.x / (size.width / 7f)).toInt().coerceIn(0, 6) },
+                    )
                 }
             ) {
                 val slot = size.width / 7f
@@ -270,6 +281,171 @@ private fun SessionRow(p: PlaySession) {
     }
 }
 
+/** How far a finger must travel sideways to flip to the next or previous week / month. */
+private val SwipeDistance = 56.dp
+
+/** Swipe right = [onPrev] (older), swipe left = [onNext] (newer). Long-press anywhere = [onHold]. */
+private fun Modifier.swipeAndHold(onPrev: () -> Unit, onNext: () -> Unit, onHold: () -> Unit) = composed {
+    val prev by rememberUpdatedState(onPrev)
+    val next by rememberUpdatedState(onNext)
+    val hold by rememberUpdatedState(onHold)
+    this
+        .pointerInput(Unit) {
+            var dx = 0f
+            detectHorizontalDragGestures(
+                onDragStart = { dx = 0f },
+                onDragEnd = {
+                    if (dx > SwipeDistance.toPx()) prev() else if (dx < -SwipeDistance.toPx()) next()
+                },
+            ) { change, d -> change.consume(); dx += d }
+        }
+        .pointerInput(Unit) { detectTapGestures(onLongPress = { hold() }) }
+}
+
+/** "This week", "Last week", or the dates, e.g. "1–7 Dec" / "29 Dec – 4 Jan". */
+private fun weekTitle(offset: Int, w: WeekStats): String = when (offset) {
+    0 -> "This week"
+    -1 -> "Last week"
+    else -> {
+        val a = w.dayStarts[0]; val b = w.dayStarts[6]
+        val sameMonth = SimpleDateFormat("MM", Locale.getDefault()).let { it.format(Date(a)) == it.format(Date(b)) }
+        if (sameMonth) SimpleDateFormat("d", Locale.getDefault()).format(Date(a)) + "–" + fmtShortDay(b)
+        else fmtShortDay(a) + " – " + fmtShortDay(b)
+    }
+}
+
+private fun fmtShortDay(ms: Long): String = SimpleDateFormat("d MMM", Locale.getDefault()).format(Date(ms))
+private fun fmtMonth(ms: Long): String = SimpleDateFormat("MMMM yyyy", Locale.getDefault()).format(Date(ms))
+
+/**
+ * The playtime chart on a player card. Week view: swipe left/right for newer/older weeks.
+ * Long-press switches to the month view, which also swipes; tapping a week there opens that week.
+ */
+@Composable
+fun PlaytimeChart(key: String, log: PlayLog) {
+    var monthMode by rememberSaveable(key) { mutableStateOf(false) }
+    var weekOff by rememberSaveable(key) { mutableIntStateOf(0) }
+    var monthOff by rememberSaveable(key) { mutableIntStateOf(0) }
+    // Which view and page to show; the slide direction follows the change in page.
+    val page = if (monthMode) Page(true, monthOff) else Page(false, weekOff)
+    AnimatedContent(
+        targetState = page,
+        transitionSpec = {
+            val spec = if (initialState.month != targetState.month) {
+                // Switching between week and month: a quick cross-fade with a slight zoom.
+                (fadeIn(tween(CARD_ANIM_MS, easing = CardEasing)) + scaleIn(tween(CARD_ANIM_MS, easing = CardEasing), initialScale = 0.96f))
+                    .togetherWith(fadeOut(tween(CARD_ANIM_MS / 2)))
+            } else {
+                val older = targetState.offset < initialState.offset
+                (slideInHorizontally(tween(CARD_ANIM_MS, easing = CardEasing)) { w -> if (older) -w else w } +
+                    fadeIn(tween(CARD_ANIM_MS)))
+                    .togetherWith(
+                        slideOutHorizontally(tween(CARD_ANIM_MS, easing = CardEasing)) { w -> if (older) w else -w } +
+                            fadeOut(tween(CARD_ANIM_MS / 2))
+                    )
+            }
+            spec.using(SizeTransform(clip = true) { _, _ -> tween(CARD_ANIM_MS, easing = CardEasing) })
+        },
+        label = "playtime",
+    ) { p ->
+        if (!p.month) {
+            val w = remember(log, p.offset) { log.week(p.offset) }
+            Box(
+                Modifier.swipeAndHold(
+                    onPrev = { if (weekOff > log.firstWeek) weekOff-- },
+                    onNext = { if (weekOff < 0) weekOff++ },
+                    onHold = { monthOff = monthOffsetOf(w.dayStarts[3]); monthMode = true },
+                )
+            ) { WeekBars(w, weekTitle(p.offset, w)) { monthOff = monthOffsetOf(w.dayStarts[3]); monthMode = true } }
+        } else {
+            val ms = remember(log, p.offset) { log.month(p.offset) }
+            Box(
+                Modifier.swipeAndHold(
+                    onPrev = { if (monthOff > log.firstMonth) monthOff-- },
+                    onNext = { if (monthOff < 0) monthOff++ },
+                    onHold = { monthMode = false },
+                )
+            ) {
+                MonthGrid(ms, focused = weekOff) { off ->
+                    weekOff = off.coerceIn(log.firstWeek, 0)
+                    monthMode = false
+                }
+            }
+        }
+    }
+}
+
+private data class Page(val month: Boolean, val offset: Int)
+
+/** Month offset (0 = this month) of the month holding [t]. A week belongs to the month of its Thursday. */
+private fun monthOffsetOf(t: Long): Int {
+    val a = java.util.Calendar.getInstance().apply { timeInMillis = t }
+    val b = java.util.Calendar.getInstance()
+    return (a.get(java.util.Calendar.YEAR) - b.get(java.util.Calendar.YEAR)) * 12 +
+        a.get(java.util.Calendar.MONTH) - b.get(java.util.Calendar.MONTH)
+}
+
+/**
+ * A month as a calendar: one row per week, each day shaded by how long they played, the week's total
+ * on the right. Tapping a row opens that week. The week last looked at is outlined.
+ */
+@Composable
+private fun MonthGrid(ms: MonthStats, focused: Int, onWeek: (Int) -> Unit) = Column {
+    val dim = MaterialTheme.colorScheme.onSurfaceVariant
+    val peak = maxOf(1L, ms.weeks.maxOf { it.dayMs.max() })
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(fmtMonth(ms.monthStart), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+        Text(fmtDur(ms.totalMs), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+        Text(" · ${ms.sessions} ${if (ms.sessions == 1) "session" else "sessions"}", style = MaterialTheme.typography.bodyMedium, color = dim)
+    }
+    Spacer(Modifier.height(Gap.Block))
+    Row(Modifier.padding(horizontal = 6.dp)) {
+        for (d in listOf("M", "T", "W", "T", "F", "S", "S"))
+            Text(d, Modifier.weight(1f), fontSize = 11.sp, color = dim, textAlign = TextAlign.Center)
+        Spacer(Modifier.width(MonthTotalW))
+    }
+    Spacer(Modifier.height(Gap.Line))
+    for (wk in ms.weeks) {
+        val future = wk.weekOffset > 0
+        val isFocused = wk.weekOffset == focused
+        Row(
+            Modifier.fillMaxWidth().padding(vertical = 2.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (isFocused) SelectBg else Color.Transparent)
+                .border(1.dp, if (isFocused) DetailLine else Color.Transparent, RoundedCornerShape(10.dp))
+                .clickable(enabled = !future) { onWeek(wk.weekOffset) }
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            for (i in 0 until 7) Box(Modifier.weight(1f).padding(2.dp).aspectRatio(1f), contentAlignment = Alignment.Center) {
+                val f = (wk.dayMs[i].toFloat() / peak).coerceIn(0f, 1f)
+                Box(
+                    Modifier.fillMaxSize().background(
+                        if (wk.dayMs[i] > 0) Color.White.copy(alpha = 0.12f + 0.78f * f) else Color(0xFF1C1C1C),
+                        RoundedCornerShape(6.dp),
+                    )
+                )
+                Text(
+                    SimpleDateFormat("d", Locale.getDefault()).format(Date(wk.dayStarts[i])), fontSize = 11.sp,
+                    color = when {
+                        !wk.inMonth[i] -> dim.copy(alpha = 0.35f)
+                        f > 0.55f -> Color.Black
+                        else -> MaterialTheme.colorScheme.onSurface
+                    },
+                    fontWeight = if (f > 0.55f) FontWeight.SemiBold else FontWeight.Normal,
+                )
+            }
+            Text(
+                if (future) "" else fmtDur(wk.totalMs), Modifier.width(MonthTotalW), fontSize = 12.sp,
+                textAlign = TextAlign.End, fontWeight = FontWeight.SemiBold,
+                color = if (wk.totalMs > 0) MaterialTheme.colorScheme.onSurface else dim,
+            )
+        }
+    }
+}
+
+private val MonthTotalW = 64.dp
+
 @Composable
 fun MemberCard(
     m: MemberStats, onlineNow: Boolean, expanded: Boolean, onToggle: () -> Unit,
@@ -329,7 +505,7 @@ fun MemberCard(
                 val weekSessions = w.daySessions.sum()
                 Stat("This week", "${fmtDur(weekMs)} · $weekSessions ${if (weekSessions == 1) "session" else "sessions"}")
                 Spacer(Modifier.height(Gap.Block))
-                WeekBars(w)
+                PlaytimeChart(m.name, m.log)
                 Spacer(Modifier.height(Gap.Block))
                 Text("All time", style = MaterialTheme.typography.labelLarge)
                 Stat("Total time", fmtDur(m.totalMs))
