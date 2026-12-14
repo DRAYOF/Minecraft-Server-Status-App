@@ -76,7 +76,7 @@ private fun fmtWeekday(ms: Long): String = SimpleDateFormat("EEE", Locale.getDef
 private fun fmtFullWeekday(ms: Long): String = SimpleDateFormat("EEEE", Locale.getDefault()).format(Date(ms))
 private fun fmtLongDay(ms: Long): String = SimpleDateFormat("EEEE d MMM", Locale.getDefault()).format(Date(ms))
 
-private val AvgOrange = Color(0xFFFF8A3D)
+private val AvgOrange: Color get() = Accent.color
 private val GridColor = Color(0xFF2A2A2A)
 private val AxisColor = Color(0xFF333333)
 private val SelectBg = Color(0xFF1D1D1D)

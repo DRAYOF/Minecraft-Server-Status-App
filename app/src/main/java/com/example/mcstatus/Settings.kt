@@ -1,7 +1,10 @@
 package com.example.mcstatus
 
 import android.content.Context
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -96,5 +99,32 @@ object TimeFmt {
         val x = h % 24
         val h12 = if (x % 12 == 0) 12 else x % 12
         return "$h12${if (x < 12) "a" else "p"}"
+    }
+}
+
+/**
+ * The app is black and white plus one accent colour, picked in Settings from five presets.
+ * The accent marks "online" and the weekday averages; warnings (like Cloudflare usage near the
+ * limit) use the same colour a few shades darker. [index] is Compose state, so the whole app
+ * recolours as soon as it changes.
+ */
+object Accent {
+    val presets = listOf(
+        "Green" to Color(0xFF3DDC84),
+        "Blue" to Color(0xFF4D9DFF),
+        "Red" to Color(0xFFFF5252),
+        "Yellow" to Color(0xFFFFD43B),
+        "Purple" to Color(0xFFB388FF),
+    )
+    val index = mutableIntStateOf(0)
+
+    val color: Color get() = presets[index.intValue.coerceIn(0, presets.lastIndex)].second
+    /** The accent a few shades darker, for warnings. */
+    val warning: Color get() = lerp(color, Color.Black, 0.35f)
+
+    fun init(ctx: Context) { index.intValue = ctx.getSharedPreferences("mc", 0).getInt("accent", 0) }
+    fun set(ctx: Context, i: Int) {
+        index.intValue = i
+        ctx.getSharedPreferences("mc", 0).edit().putInt("accent", i).apply()
     }
 }
