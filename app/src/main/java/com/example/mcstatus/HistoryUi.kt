@@ -9,6 +9,7 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.ui.composed
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
@@ -598,6 +599,7 @@ fun LazyListScope.historyItems(
     onSplit: (MemberStats) -> Unit,
     openCard: String?,
     onOpenCard: (String?) -> Unit,
+    storageBytes: Long?,
 ) {
     val status = (live as? UiState.Ok)?.s
     // One source of truth for "online now": the same live check the header uses. Online members first.
@@ -620,6 +622,11 @@ fun LazyListScope.historyItems(
                             else if (recording) "No players seen yet"
                             else "",
                         style = MaterialTheme.typography.bodySmall, color = dim,
+                    )
+                    // Everything is stored on this phone; show how much room it takes.
+                    if (storageBytes != null) Text(
+                        "Storage " + android.text.format.Formatter.formatShortFileSize(LocalContext.current, storageBytes),
+                        Modifier.padding(top = Gap.Line), style = MaterialTheme.typography.bodySmall, color = dim,
                     )
                 }
                 Switch(checked = recording, onCheckedChange = onRecord)

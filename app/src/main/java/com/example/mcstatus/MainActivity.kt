@@ -327,6 +327,9 @@ fun App() {
             val hist by produceState<History?>(null, sel.id, st, histTick) {
                 value = withContext(Dispatchers.IO) { Sessions.history(ctx, sel.id) }
             }
+            val storage by produceState<Long?>(null, hist) {
+                value = withContext(Dispatchers.IO) { Sessions.storageBytes(ctx) }
+            }
             var confirmClear by remember { mutableStateOf(false) }
             var mergeBase by remember(sel.id) { mutableStateOf<MemberStats?>(null) }
             var mergeError by remember(sel.id) { mutableStateOf<String?>(null) }
@@ -339,6 +342,7 @@ fun App() {
                     onSplit = { splitTarget = it },
                     openCard = openCard,
                     onOpenCard = { openCard = it },
+                    storageBytes = storage,
                 )
             }
             when (st) {

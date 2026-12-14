@@ -204,14 +204,8 @@ internal class SessionDb(ctx: Context) : SQLiteOpenHelper(ctx, "sessions.db", nu
         if (oldVersion < 3) createCloud(db)
     }
 
-    override fun onOpen(db: SQLiteDatabase) {
-        // Keep a year of history.
-        if (!db.isReadOnly) {
-            val old = arrayOf<Any>(System.currentTimeMillis() - 365L * 86_400_000L)
-            db.execSQL("DELETE FROM sessions WHERE open = 0 AND end_ms < ?", old)
-            db.execSQL("DELETE FROM cloud_sessions WHERE open = 0 AND end_ms < ?", old)
-        }
-    }
+    // All history is kept on the phone for good (nothing is deleted by age), so past weeks and
+    // months can always be browsed. "Clear history" is the only thing that removes it.
 }
 
 /**
@@ -349,9 +343,14 @@ object Sessions {
         val db = db(ctx)
         db.execSQL("DELETE FROM sessions WHERE server_id=?", arrayOf<Any>(serverId))
         db.execSQL("DELETE FROM meta WHERE server_id=?", arrayOf<Any>(serverId))
-        if (address != null)
-            db.execSQL("INSERT OR REPLACE INTO cloud_cut(address, cut_ms) VALUES(?,?)",
-                arrayOf<Any>(Cloud.key(address), System.currentTimeMillis()))
+        if (address != null) {
+            val now = System.currentTimeMillis()
+            db.execSQL("INSERT OR REPLACE INTO cloud_cut(address, cut_ms) VALUES(?,?)", arrayOf<Any>(Cloud.key(address), now))
+            // Tracker sessions before the cut are hidden for good, so free their space too.
+            db.execSQL("DELETE FROM cloud_sessions WHERE address=? AND open=0 AND end_ms <= ?", arrayOf<Any>(Cloud.key(address), now))
+        }
+        // Give the freed space back to the phone so the storage figure drops.
+        db.execSQL("VACUUM")
     }
 
     /** Removes everything stored for a deleted server, including its merged members. */
@@ -478,6 +477,12 @@ object Sessions {
     @Synchronized
     fun split(ctx: Context, serverId: String, member: String) {
         db(ctx).execSQL("DELETE FROM merges WHERE server_id=? AND member=?", arrayOf<Any>(serverId, member))
+    }
+
+    /** Bytes the player history takes on the phone (the database and its journal files). */
+    fun storageBytes(ctx: Context): Long {
+        val f = ctx.getDatabasePath("sessions.db")
+        return listOf("", "-journal", "-wal", "-shm").sumOf { java.io.File(f.path + it).length() }
     }
 
     @Synchronized
