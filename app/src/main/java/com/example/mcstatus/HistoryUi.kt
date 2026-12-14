@@ -467,6 +467,17 @@ fun MemberCard(
                     m.name, Modifier.weight(1f).padding(end = Gap.Block), style = MaterialTheme.typography.titleMedium,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
+                // Total playtime while collapsed; it fades out as the card opens (the full stats show it).
+                AnimatedVisibility(
+                    visible = !expanded,
+                    enter = fadeIn(tween(CARD_ANIM_MS, easing = CardEasing)),
+                    exit = fadeOut(tween(CARD_ANIM_MS / 2, easing = FastOutLinearInEasing)),
+                ) {
+                    Text(
+                        fmtDur(m.totalMs), Modifier.padding(end = if (onlineNow) Gap.Block else 0.dp),
+                        style = MaterialTheme.typography.bodyMedium, color = dim, maxLines = 1,
+                    )
+                }
                 if (onlineNow) OnlinePill()
                 Text(
                     "▾", Modifier.padding(start = Gap.Block).rotate(chevron),
