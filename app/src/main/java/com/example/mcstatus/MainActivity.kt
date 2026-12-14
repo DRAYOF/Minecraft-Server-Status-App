@@ -20,9 +20,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
@@ -46,8 +49,8 @@ private val White = Color(0xFFFFFFFF)
 internal val PanelColor = Color(0xFF111111)
 private val LineColor = Color(0xFF2E2E2E)
 private val Dim = Color(0xFF9A9A9A)
-/** The one accent for "someone is online", used by the server list, the header and the player cards. */
-internal val OnlineGreen = Color(0xFF3DDC84)
+/** The one accent colour (picked in Settings): "someone is online", the header and the player cards. */
+internal val OnlineGreen: Color get() = Accent.color
 
 /**
  * One spacing scale for the whole app, so the same kind of gap is always the same size:
@@ -69,13 +72,14 @@ internal object Gap {
     val Row = 56.dp
 }
 
-private val BwScheme = darkColorScheme(
+private fun bwScheme(warning: Color) = darkColorScheme(
     primary = White, onPrimary = Black,
     secondary = White, onSecondary = Black,
     background = Black, onBackground = White,
     surface = Black, onSurface = White,
     surfaceVariant = Color(0xFF2A2A2A), onSurfaceVariant = Dim,
     outline = Color(0xFF5A5A5A), outlineVariant = LineColor,
+    error = warning, onError = White,
 )
 
 internal val inForeground = mutableStateOf(false)
@@ -116,9 +120,18 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         TimeFmt.init(this)
-        if (savedInstanceState == null) handleIntent(intent)
+        Accent.init(this)
+        if (savedInstanceState == null) {
+            handleIntent(intent)
+            // Auto backup: every app open by default; otherwise make sure the next timed one is planned.
+            val app = applicationContext
+            Thread {
+                if (AutoBackup.mode(app) == AutoBackup.MODE_OPEN) AutoBackup.run(app)
+                AutoBackup.schedule(app)
+            }.start()
+        }
         setContent {
-            MaterialTheme(colorScheme = BwScheme) {
+            MaterialTheme(colorScheme = bwScheme(Accent.warning)) {
                 Surface(Modifier.fillMaxSize(), color = Black) { App() }
             }
         }
@@ -326,15 +339,22 @@ fun App() {
             val hist by produceState<History?>(null, sel.id, st, histTick) {
                 value = withContext(Dispatchers.IO) { Sessions.history(ctx, sel.id) }
             }
+            val storage by produceState<Long?>(null, hist) {
+                value = withContext(Dispatchers.IO) { Sessions.storageBytes(ctx) }
+            }
             var confirmClear by remember { mutableStateOf(false) }
             var mergeBase by remember(sel.id) { mutableStateOf<MemberStats?>(null) }
             var mergeError by remember(sel.id) { mutableStateOf<String?>(null) }
             var splitTarget by remember(sel.id) { mutableStateOf<MemberStats?>(null) }
+            var openCard by rememberSaveable(sel.id) { mutableStateOf<String?>(null) } // the one open player card
             val historyBlock: LazyListScope.() -> Unit = {
                 historyItems(
                     hist, sel.record, st, { on -> setRecord(sel.id, on) }, { confirmClear = true },
                     onMerge = { mergeError = null; mergeBase = it },
                     onSplit = { splitTarget = it },
+                    openCard = openCard,
+                    onOpenCard = { openCard = it },
+                    storageBytes = storage,
                 )
             }
             when (st) {
@@ -608,21 +628,10 @@ fun SettingsScreen(onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     fun toast(msg: String) = Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
-    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        busy = true
-        scope.launch {
-            val r = withContext(Dispatchers.IO) {
-                runCatching {
-                    val text = Backup.export(ctx)
-                    ctx.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(text.toByteArray()) }
-                }
-            }
-            busy = false
-            toast(r.fold({ "Backup saved" }, { "Backup failed: ${it.message}" }))
-        }
-    }
     var pendingImport by remember { mutableStateOf<Uri?>(null) }
+    val showLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+        r.data?.data?.let { pendingImport = it }
+    }
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) pendingImport = uri
     }
@@ -714,6 +723,12 @@ fun SettingsScreen(onBack: () -> Unit) {
             }, modifier = Modifier.fillMaxWidth(), border = BorderStroke(1.dp, LineColor)) {
                 Text("Hide persistent notification")
             }
+        }
+
+        Panel {
+            Text("Colour", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(Gap.Block))
+            AccentPicker()
         }
 
         Panel {
@@ -828,14 +843,40 @@ fun SettingsScreen(onBack: () -> Unit) {
         Panel {
             Text("Backup", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(Gap.Block))
+            var bMode by remember { mutableIntStateOf(AutoBackup.mode(ctx)) }
+            var bHour by remember { mutableIntStateOf(AutoBackup.hour(ctx)) }
+            var bEvery by remember { mutableIntStateOf(AutoBackup.everyHours(ctx)) }
+            fun plan(m: Int = bMode, h: Int = bHour, e: Int = bEvery) {
+                bMode = m; bHour = h; bEvery = e; AutoBackup.setPlan(ctx, m, h, e)
+            }
+            Text("Auto backup", color = Dim)
+            Spacer(Modifier.height(Gap.Item))
+            ChoiceRow(listOf(AutoBackup.MODE_OPEN to "App open", AutoBackup.MODE_DAILY to "Daily", AutoBackup.MODE_EVERY to "Interval"), bMode) { plan(m = it) }
+            when (bMode) {
+                AutoBackup.MODE_DAILY -> HourStepper("Time", bHour) { plan(h = it) }
+                AutoBackup.MODE_EVERY -> {
+                    Spacer(Modifier.height(Gap.Item))
+                    ChoiceRow(listOf(1 to "1h", 6 to "6h", 12 to "12h", 24 to "24h"), bEvery) { plan(e = it) }
+                }
+            }
+            val last = AutoBackup.last(ctx)
+            Text(
+                (if (last > 0) "Last " + TimeFmt.dateTime(last) else "No backup yet") + " · " + AutoBackup.folderLabel(ctx),
+                Modifier.padding(top = Gap.Item), style = MaterialTheme.typography.bodySmall, color = Dim,
+            )
+            Spacer(Modifier.height(Gap.Block))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Gap.Item)) {
                 Button(
                     onClick = {
-                        val day = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
-                        exportLauncher.launch("mc-status-backup-$day.json")
+                        // Opens the phone's file browser in the backup folder. Picking a file there offers to restore it.
+                        val open = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                        if (Build.VERSION.SDK_INT >= 26) open.putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, AutoBackup.folderUri())
+                        runCatching { showLauncher.launch(open) }.onFailure {
+                            runCatching { ctx.startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS)) }
+                        }
                     },
                     enabled = !busy, modifier = Modifier.weight(1f),
-                ) { Text("Save backup") }
+                ) { Text("Show backup") }
                 OutlinedButton(
                     onClick = { importLauncher.launch(arrayOf("application/json", "application/octet-stream", "text/plain")) },
                     enabled = !busy, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, LineColor),
@@ -928,13 +969,33 @@ private fun UsageBody(u: CloudUsage, pct: Int) {
         Box(Modifier.fillMaxWidth().height(8.dp).background(Color(0xFF262626), RoundedCornerShape(4.dp))) {
             Box(
                 Modifier.fillMaxWidth((u.today.toFloat() / u.limit).coerceIn(0f, 1f)).height(8.dp)
-                    .background(if (pct >= 80) Color(0xFFFF8A3D) else White, RoundedCornerShape(4.dp))
+                    .background(if (pct >= 80) Accent.warning else White, RoundedCornerShape(4.dp))
             )
         }
         val c = java.util.Calendar.getInstance().apply { timeInMillis = u.resetsAt }
         val reset = TimeFmt.clock(c.get(java.util.Calendar.HOUR_OF_DAY) * 60 + c.get(java.util.Calendar.MINUTE))
         Text("Resets $reset · Yesterday ${"%,d".format(u.yesterday)}", Modifier.padding(top = Gap.Item),
             style = MaterialTheme.typography.bodySmall, color = Dim)
+    }
+}
+
+/** Five preset accent colours as round swatches; the chosen one has a white ring. */
+@Composable
+fun AccentPicker() {
+    val ctx = LocalContext.current
+    val sel = Accent.index.intValue
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Accent.presets.forEachIndexed { i, (name, c) ->
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(
+                    Modifier.size(44.dp).clip(RoundedCornerShape(22.dp))
+                        .border(2.dp, if (i == sel) White else Color.Transparent, RoundedCornerShape(22.dp))
+                        .clickable { Accent.set(ctx, i) }
+                        .padding(5.dp).background(c, RoundedCornerShape(17.dp))
+                )
+                Text(name, Modifier.padding(top = Gap.Line), fontSize = 11.sp, color = if (i == sel) White else Dim)
+            }
+        }
     }
 }
 

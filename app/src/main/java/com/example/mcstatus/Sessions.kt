@@ -20,8 +20,11 @@ class MemberStats(
     val hours: LongArray,       // ms spent online in each hour of the day (local time)
     val windowStart: Int?,      // start hour of the busiest 3-hour window
     val activeDays: Int,
-    val week: WeekStats,
-)
+    val log: PlayLog,           // every day's playtime, for browsing past weeks and months
+) {
+    /** The current week. */
+    val week: WeekStats = log.week(0)
+}
 
 /**
  * Playtime for the current week (Monday to Sunday, local time).
@@ -31,20 +34,132 @@ class MemberStats(
  */
 class WeekStats(
     val dayStarts: LongArray, // local midnight of Monday..Sunday
-    val today: Int,           // 0 = Monday
+    val today: Int,           // 0 = Monday; 7 when the whole week is in the past
     val dayMs: LongArray,
     val daySessions: IntArray, // sessions started on each day
     val avgMs: LongArray?,
     val avgCounts: IntArray,  // how many of each weekday went into the average
     val daysCollected: Int,
-    // Usual time online per weekday (Mon..Sun), from sessions of USUAL_MIN_MS or longer:
-    val usualStart: IntArray, // average start, minutes after midnight (-1 = no data)
-    val usualLen: IntArray,   // average length in minutes
-    val usualCount: IntArray, // sessions it is based on
+    val daySpans: List<List<PlaySession>>, // sessions started on each day (Mon..Sun), earliest first
 )
 
-/** Sessions shorter than this are left out of the usual time online. */
-const val USUAL_MIN_MS = 10 * 60_000L
+/**
+ * One play session. [playedMs] is the time actually seen online: for a merged member who switched
+ * accounts, the short gap between accounts is not counted. [open] = still playing.
+ */
+class PlaySession(val start: Long, val end: Long, val playedMs: Long, val open: Boolean)
+
+/** Sets [cal] to local midnight of the day holding [t] and returns it. */
+internal fun midnight(cal: Calendar, t: Long): Long {
+    cal.timeInMillis = t
+    cal.set(Calendar.HOUR_OF_DAY, 0); cal.set(Calendar.MINUTE, 0)
+    cal.set(Calendar.SECOND, 0); cal.set(Calendar.MILLISECOND, 0)
+    return cal.timeInMillis
+}
+
+/** 0 = Monday .. 6 = Sunday. */
+internal fun weekday(cal: Calendar): Int = (cal.get(Calendar.DAY_OF_WEEK) + 5) % 7
+
+/** One week's row in the month view: its Monday, playtime per day, and the week's total. */
+class MonthWeek(val weekOffset: Int, val dayStarts: LongArray, val dayMs: LongArray, val inMonth: BooleanArray) {
+    val totalMs: Long get() = dayMs.sum()
+}
+
+/** A calendar month as rows of Monday-to-Sunday weeks. [monthStart] = local midnight of the 1st. */
+class MonthStats(val monthStart: Long, val weeks: List<MonthWeek>, val totalMs: Long, val sessions: Int)
+
+/**
+ * A member's whole play record, by day. Weeks and months are counted back from [now]:
+ * offset 0 = this week / this month, -1 = the one before, and so on.
+ */
+class PlayLog(
+    private val daily: Map<Long, Long>,      // local midnight -> ms played that day
+    private val dailyCount: Map<Long, Int>,  // local midnight -> sessions started that day
+    private val spans: List<PlaySession>,
+    private val firstStart: Long,
+    private val now: Long,
+) {
+    /** Offset of the oldest week with any data (0 if all data is from this week). */
+    val firstWeek: Int = -weeksBetween(mondayOf(firstStart), mondayOf(now))
+
+    /** Offset of the oldest month with any data. */
+    val firstMonth: Int = run {
+        val a = Calendar.getInstance().apply { timeInMillis = firstStart }
+        val b = Calendar.getInstance().apply { timeInMillis = now }
+        -((b.get(Calendar.YEAR) - a.get(Calendar.YEAR)) * 12 + b.get(Calendar.MONTH) - a.get(Calendar.MONTH))
+    }
+
+    private fun mondayOf(t: Long): Long {
+        val cal = Calendar.getInstance()
+        midnight(cal, t)
+        cal.add(Calendar.DAY_OF_MONTH, -weekday(cal))
+        return cal.timeInMillis
+    }
+
+    /** Whole weeks from Monday [a] to Monday [b], safe across daylight-saving changes. */
+    private fun weeksBetween(a: Long, b: Long): Int = Math.round((b - a) / (7 * 86_400_000.0)).toInt()
+
+    fun week(offset: Int): WeekStats {
+        val cal = Calendar.getInstance()
+        val todayStart = midnight(cal, now)
+        val todayIdx = weekday(cal)
+        cal.add(Calendar.DAY_OF_MONTH, -todayIdx + 7 * offset)
+        val starts = LongArray(7)
+        for (i in 0 until 7) { starts[i] = cal.timeInMillis; cal.add(Calendar.DAY_OF_MONTH, 1) }
+        val weekEnd = cal.timeInMillis
+        val daySpans = List(7) { i ->
+            val to = if (i < 6) starts[i + 1] else weekEnd
+            spans.filter { it.start >= starts[i] && it.start < to }
+        }
+        val dayMs = LongArray(7) { daily[starts[it]] ?: 0L }
+        val daySessions = IntArray(7) { dailyCount[starts[it]] ?: 0 }
+        // Average each weekday over the days from first seen up to yesterday (today isn't over yet).
+        val sum = LongArray(7)
+        val cnt = IntArray(7)
+        var n = 0
+        var d = midnight(cal, firstStart)
+        while (d < todayStart) {
+            val w = weekday(cal)
+            sum[w] += daily[d] ?: 0L
+            cnt[w]++
+            n++
+            cal.add(Calendar.DAY_OF_MONTH, 1)
+            d = cal.timeInMillis
+        }
+        val avg = if (n >= AVG_MIN_DAYS) LongArray(7) { if (cnt[it] > 0) sum[it] / cnt[it] else 0L } else null
+        val today = when { offset == 0 -> todayIdx; offset < 0 -> 7; else -> -1 }
+        return WeekStats(starts, today, dayMs, daySessions, avg, cnt, n, daySpans)
+    }
+
+    fun month(offset: Int): MonthStats {
+        val cal = Calendar.getInstance()
+        midnight(cal, now)
+        cal.set(Calendar.DAY_OF_MONTH, 1)
+        cal.add(Calendar.MONTH, offset)
+        val monthStart = cal.timeInMillis
+        val month = cal.get(Calendar.MONTH)
+        cal.add(Calendar.MONTH, 1)
+        val monthEnd = cal.timeInMillis
+        val thisMonday = mondayOf(now)
+        val weeks = mutableListOf<MonthWeek>()
+        var monday = mondayOf(monthStart)
+        while (monday < monthEnd) {
+            cal.timeInMillis = monday
+            val starts = LongArray(7)
+            val inMonth = BooleanArray(7)
+            for (i in 0 until 7) {
+                starts[i] = cal.timeInMillis
+                inMonth[i] = cal.get(Calendar.MONTH) == month
+                cal.add(Calendar.DAY_OF_MONTH, 1)
+            }
+            weeks.add(MonthWeek(weeksBetween(thisMonday, monday), starts, LongArray(7) { daily[starts[it]] ?: 0L }, inMonth))
+            monday = cal.timeInMillis
+        }
+        val total = daily.filterKeys { it in monthStart until monthEnd }.values.sum()
+        val sessions = dailyCount.filterKeys { it in monthStart until monthEnd }.values.sum()
+        return MonthStats(monthStart, weeks, total, sessions)
+    }
+}
 
 /** The orange weekday average shows once this many full days of data exist for a member. */
 const val AVG_MIN_DAYS = 14
@@ -89,14 +204,8 @@ internal class SessionDb(ctx: Context) : SQLiteOpenHelper(ctx, "sessions.db", nu
         if (oldVersion < 3) createCloud(db)
     }
 
-    override fun onOpen(db: SQLiteDatabase) {
-        // Keep a year of history.
-        if (!db.isReadOnly) {
-            val old = arrayOf<Any>(System.currentTimeMillis() - 365L * 86_400_000L)
-            db.execSQL("DELETE FROM sessions WHERE open = 0 AND end_ms < ?", old)
-            db.execSQL("DELETE FROM cloud_sessions WHERE open = 0 AND end_ms < ?", old)
-        }
-    }
+    // All history is kept on the phone for good (nothing is deleted by age), so past weeks and
+    // months can always be browsed. "Clear history" is the only thing that removes it.
 }
 
 /**
@@ -234,9 +343,14 @@ object Sessions {
         val db = db(ctx)
         db.execSQL("DELETE FROM sessions WHERE server_id=?", arrayOf<Any>(serverId))
         db.execSQL("DELETE FROM meta WHERE server_id=?", arrayOf<Any>(serverId))
-        if (address != null)
-            db.execSQL("INSERT OR REPLACE INTO cloud_cut(address, cut_ms) VALUES(?,?)",
-                arrayOf<Any>(Cloud.key(address), System.currentTimeMillis()))
+        if (address != null) {
+            val now = System.currentTimeMillis()
+            db.execSQL("INSERT OR REPLACE INTO cloud_cut(address, cut_ms) VALUES(?,?)", arrayOf<Any>(Cloud.key(address), now))
+            // Tracker sessions before the cut are hidden for good, so free their space too.
+            db.execSQL("DELETE FROM cloud_sessions WHERE address=? AND open=0 AND end_ms <= ?", arrayOf<Any>(Cloud.key(address), now))
+        }
+        // Give the freed space back to the phone so the storage figure drops.
+        db.execSQL("VACUUM")
     }
 
     /** Removes everything stored for a deleted server, including its merged members. */
@@ -365,67 +479,10 @@ object Sessions {
         db(ctx).execSQL("DELETE FROM merges WHERE server_id=? AND member=?", arrayOf<Any>(serverId, member))
     }
 
-    /** Sets [cal] to local midnight of the day holding [t] and returns it. */
-    private fun midnight(cal: Calendar, t: Long): Long {
-        cal.timeInMillis = t
-        cal.set(Calendar.HOUR_OF_DAY, 0); cal.set(Calendar.MINUTE, 0)
-        cal.set(Calendar.SECOND, 0); cal.set(Calendar.MILLISECOND, 0)
-        return cal.timeInMillis
-    }
-
-    /** 0 = Monday .. 6 = Sunday. */
-    private fun weekday(cal: Calendar): Int = (cal.get(Calendar.DAY_OF_WEEK) + 5) % 7
-
-    /**
-     * Average start time and length per weekday. Start times are averaged around the clock (so 23:30
-     * and 00:30 average to midnight, not noon).
-     */
-    private fun usual(cal: Calendar, spans: List<LongArray>): Triple<IntArray, IntArray, IntArray> {
-        val sx = DoubleArray(7); val sy = DoubleArray(7); val len = LongArray(7); val n = IntArray(7)
-        for (sp in spans) {
-            if (sp[1] - sp[0] < USUAL_MIN_MS) continue
-            cal.timeInMillis = sp[0]
-            val w = weekday(cal)
-            val m = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
-            val a = 2 * Math.PI * m / 1440.0
-            sx[w] += Math.cos(a); sy[w] += Math.sin(a)
-            len[w] += sp[1] - sp[0]; n[w]++
-        }
-        val start = IntArray(7) { w ->
-            if (n[w] == 0) -1
-            else ((Math.toDegrees(Math.atan2(sy[w], sx[w])) / 360.0 * 1440.0 + 1440.0) % 1440.0).toInt()
-        }
-        val avgLen = IntArray(7) { if (n[it] == 0) 0 else (len[it] / n[it] / 60_000L).toInt() }
-        return Triple(start, avgLen, n)
-    }
-
-    private fun weekStats(
-        cal: Calendar, daily: Map<Long, Long>, dailyCount: Map<Long, Int>, spans: List<LongArray>,
-        firstStart: Long, now: Long,
-    ): WeekStats {
-        val (uStart, uLen, uCount) = usual(cal, spans)
-        val todayStart = midnight(cal, now)
-        val today = weekday(cal)
-        cal.add(Calendar.DAY_OF_MONTH, -today)
-        val starts = LongArray(7)
-        for (i in 0 until 7) { starts[i] = cal.timeInMillis; cal.add(Calendar.DAY_OF_MONTH, 1) }
-        val dayMs = LongArray(7) { daily[starts[it]] ?: 0L }
-        val daySessions = IntArray(7) { dailyCount[starts[it]] ?: 0 }
-        // Average each weekday over the days from first seen up to yesterday (today isn't over yet).
-        val sum = LongArray(7)
-        val cnt = IntArray(7)
-        var n = 0
-        var d = midnight(cal, firstStart)
-        while (d < todayStart) {
-            val w = weekday(cal)
-            sum[w] += daily[d] ?: 0L
-            cnt[w]++
-            n++
-            cal.add(Calendar.DAY_OF_MONTH, 1)
-            d = cal.timeInMillis
-        }
-        val avg = if (n >= AVG_MIN_DAYS) LongArray(7) { if (cnt[it] > 0) sum[it] / cnt[it] else 0L } else null
-        return WeekStats(starts, today, dayMs, daySessions, avg, cnt, n, uStart, uLen, uCount)
+    /** Bytes the player history takes on the phone (the database and its journal files). */
+    fun storageBytes(ctx: Context): Long {
+        val f = ctx.getDatabasePath("sessions.db")
+        return listOf("", "-journal", "-wal", "-shm").sumOf { java.io.File(f.path + it).length() }
     }
 
     @Synchronized
@@ -479,12 +536,15 @@ object Sessions {
             // time actually seen online is counted, never the gap itself.
             val merged = names[name]!!.size > 1
             val sessionStarts = mutableListOf<Long>()
-            val spans = mutableListOf<LongArray>() // [start, end] of each play session
+            val spans = mutableListOf<LongArray>() // [start, end, played ms, open] of each play session
             var prevEnd = Long.MIN_VALUE
             for (s in list) {
+                val open = if (s[2] == 1L && now - s[1] <= gap) 1L else 0L
                 if (!(merged && sessionStarts.isNotEmpty() && s[0] - prevEnd <= gap)) {
-                    sessionStarts.add(s[0]); spans.add(longArrayOf(s[0], s[1]))
-                } else spans.last()[1] = maxOf(spans.last()[1], s[1])
+                    sessionStarts.add(s[0]); spans.add(longArrayOf(s[0], s[1], s[1] - s[0], open))
+                } else spans.last().let {
+                    it[1] = maxOf(it[1], s[1]); it[2] += s[1] - s[0]; it[3] = maxOf(it[3], open)
+                }
                 prevEnd = maxOf(prevEnd, s[1])
             }
             total += sessionStarts.size
@@ -534,7 +594,7 @@ object Sessions {
                 sessionStarts.last(), last[1],
                 last[2] == 1L && now - last[1] <= gap,
                 hours, if (best >= 0) best else null, maxOf(daily.count { it.value > 0 }, 1),
-                weekStats(cal, daily, dailyCount, spans, list.first()[0], now),
+                PlayLog(daily, dailyCount, spans.map { PlaySession(it[0], it[1], it[2], it[3] == 1L) }, list.first()[0], now),
             )
         }.sortedWith(compareByDescending<MemberStats> { it.online }.thenByDescending { it.lastEnd })
         return History(if (minStart == Long.MAX_VALUE) null else minStart, total, members)

@@ -1,7 +1,18 @@
 package com.example.mcstatus
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.ui.composed
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -65,7 +76,7 @@ private fun fmtWeekday(ms: Long): String = SimpleDateFormat("EEE", Locale.getDef
 private fun fmtFullWeekday(ms: Long): String = SimpleDateFormat("EEEE", Locale.getDefault()).format(Date(ms))
 private fun fmtLongDay(ms: Long): String = SimpleDateFormat("EEEE d MMM", Locale.getDefault()).format(Date(ms))
 
-private val AvgOrange = Color(0xFFFF8A3D)
+private val AvgOrange: Color get() = Accent.color
 private val GridColor = Color(0xFF2A2A2A)
 private val AxisColor = Color(0xFF333333)
 private val SelectBg = Color(0xFF1D1D1D)
@@ -86,24 +97,22 @@ private fun LegendChip(color: Color, swatchW: androidx.compose.ui.unit.Dp, label
 
 @Composable
 private fun DetailRow(k: String, v: String) = InfoRow(k, AnnotatedString(v), vertical = 5.dp)
-private val UsualAmber = Color(0xFFFFB300)
 
 /**
  * This week's playtime per day as white bars, with the member's weekday average as slim orange bars once
  * enough data exists. Tapping a day shows that day's total and the weekday average underneath.
  */
 @Composable
-fun WeekBars(w: WeekStats) {
+private fun WeekBars(w: WeekStats, title: String, onHold: () -> Unit) = Column {
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
-    val empty = MaterialTheme.colorScheme.outlineVariant
-    var sel by remember(w.dayStarts[0]) { mutableStateOf(w.today) }
+    var sel by remember(w.dayStarts[0]) { mutableStateOf(w.today.coerceIn(0, 6)) }
     val avg = w.avgMs
     // Round the top of the scale up to a whole hour so the label is tidy.
     val peak = maxOf(w.dayMs.maxOrNull() ?: 0L, avg?.maxOrNull() ?: 0L)
     val topH = maxOf(1L, (peak + 3_599_999L) / 3_600_000L)
     val top = topH * 3_600_000f
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("This week", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
         LegendChip(Color.White.copy(alpha = 0.85f), 10.dp, "Played")
         if (avg != null) { Spacer(Modifier.width(6.dp)); LegendChip(AvgOrange, 6.dp, "Average") }
     }
@@ -123,7 +132,10 @@ fun WeekBars(w: WeekStats) {
         Column(Modifier.weight(1f)) {
             Canvas(
                 Modifier.fillMaxWidth().height(chartH + headroom).pointerInput(w) {
-                    detectTapGestures { o -> sel = (o.x / (size.width / 7f)).toInt().coerceIn(0, 6) }
+                    detectTapGestures(
+                        onLongPress = { onHold() },
+                        onTap = { o -> sel = (o.x / (size.width / 7f)).toInt().coerceIn(0, 6) },
+                    )
                 }
             ) {
                 val slot = size.width / 7f
@@ -190,56 +202,6 @@ fun WeekBars(w: WeekStats) {
             }
         }
     }
-    // Usual time online per weekday: an amber bar from average start to average end, on a
-    // midnight-to-midnight scale. Late sessions that run past midnight wrap to the top.
-    Spacer(Modifier.height(Gap.Block))
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("Usually online", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
-        Box(Modifier.size(10.dp).background(UsualAmber))
-        Text(" Typical time of day", fontSize = 11.sp, color = dim)
-    }
-    Spacer(Modifier.height(6.dp))
-    Row {
-        Box(Modifier.width(34.dp).height(150.dp)) {
-            for (h in listOf(0, 6, 12, 18, 24)) Text(
-                TimeFmt.axis(h % 24).let { if (h == 24) TimeFmt.axis(0) else it }, fontSize = 10.sp, color = dim,
-                modifier = Modifier.offset(y = (150 * h / 24 - (if (h == 24) 12 else if (h == 0) 0 else 6)).dp),
-            )
-        }
-        Column(Modifier.weight(1f)) {
-            Canvas(
-                Modifier.fillMaxWidth().height(150.dp).pointerInput(w) {
-                    detectTapGestures { o -> sel = (o.x / (size.width / 7f)).toInt().coerceIn(0, 6) }
-                }
-            ) {
-                val slot = size.width / 7f
-                val barW = slot * 0.5f
-                for (h in listOf(0, 6, 12, 18, 24)) {
-                    val y = size.height * h / 24f
-                    drawLine(empty, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
-                }
-                for (i in 0 until 7) {
-                    val st = w.usualStart[i]
-                    if (st < 0) continue
-                    val x = i * slot + (slot - barW) / 2f
-                    val c = UsualAmber.copy(alpha = if (i == sel) 1f else 0.65f)
-                    val end = st + maxOf(w.usualLen[i], 10)
-                    fun seg(a: Int, b: Int) = drawRect(
-                        c, Offset(x, size.height * a / 1440f), Size(barW, maxOf(2f, size.height * (b - a) / 1440f)),
-                    )
-                    seg(st, minOf(end, 1440))
-                    if (end > 1440) seg(0, end - 1440)
-                }
-            }
-            Row(Modifier.fillMaxWidth().padding(top = 2.dp)) {
-                for (i in 0 until 7) Text(
-                    fmtWeekday(w.dayStarts[i]), Modifier.weight(1f), fontSize = 10.sp, textAlign = TextAlign.Center,
-                    color = if (i == sel) MaterialTheme.colorScheme.onSurface else dim,
-                    fontWeight = if (i == w.today) FontWeight.Bold else FontWeight.Normal,
-                )
-            }
-        }
-    }
     // Breakdown for the tapped day.
     Spacer(Modifier.height(Gap.Block))
     val dayName = fmtFullWeekday(w.dayStarts[sel])
@@ -292,35 +254,212 @@ fun WeekBars(w: WeekStats) {
                 style = MaterialTheme.typography.bodySmall, color = dim,
             )
         }
-        if (w.usualStart[sel] >= 0) {
-            Spacer(Modifier.height(Gap.Line))
-            InfoRow(
-                "Usually on ${dayName}s",
-                buildAnnotatedString {
-                    withStyle(SpanStyle(color = UsualAmber, fontWeight = FontWeight.SemiBold)) {
-                        append(TimeFmt.clock(w.usualStart[sel]) + "–" + TimeFmt.clock(w.usualStart[sel] + w.usualLen[sel]))
-                    }
-                },
-                vertical = 4.dp,
-            )
-        } else {
-            Text("No usual time yet", style = MaterialTheme.typography.bodySmall, color = dim,
-                modifier = Modifier.padding(top = Gap.Item))
+        // Every session started on this day, earliest first.
+        val list = w.daySpans[sel]
+        if (list.isNotEmpty()) {
+            Spacer(Modifier.height(Gap.Item))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(DetailLine))
+            Spacer(Modifier.height(Gap.Item))
+            for (p in list) SessionRow(p)
         }
     }
 }
 
+/** One session: start to end on the left, time played on the right. Green while still playing. */
 @Composable
-fun MemberCard(m: MemberStats, onlineNow: Boolean, onMerge: () -> Unit, onSplit: () -> Unit) {
+private fun SessionRow(p: PlaySession) {
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
-    // Collapsed by default: tap the header to show the full stats. Remembered per member.
-    var expanded by rememberSaveable(m.name) { mutableStateOf(false) }
-    val chevron by animateFloatAsState(if (expanded) 180f else 0f, tween(CARD_ANIM_MS), label = "chevron")
+    Row(Modifier.fillMaxWidth().padding(vertical = Gap.Line), verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            Modifier.size(6.dp).background(if (p.open) OnlineGreen else Color.White.copy(alpha = 0.42f), RoundedCornerShape(3.dp))
+        )
+        Text(
+            TimeFmt.time(p.start) + " – " + (if (p.open) "now" else TimeFmt.time(p.end)),
+            Modifier.weight(1f).padding(start = Gap.Item),
+            style = MaterialTheme.typography.bodyMedium, color = if (p.open) OnlineGreen else dim,
+        )
+        Text(fmtDur(p.playedMs), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+/** How far a finger must travel sideways to flip to the next or previous week / month. */
+private val SwipeDistance = 56.dp
+
+/** Swipe right = [onPrev] (older), swipe left = [onNext] (newer). Long-press anywhere = [onHold]. */
+private fun Modifier.swipeAndHold(onPrev: () -> Unit, onNext: () -> Unit, onHold: () -> Unit) = composed {
+    val prev by rememberUpdatedState(onPrev)
+    val next by rememberUpdatedState(onNext)
+    val hold by rememberUpdatedState(onHold)
+    this
+        .pointerInput(Unit) {
+            var dx = 0f
+            detectHorizontalDragGestures(
+                onDragStart = { dx = 0f },
+                onDragEnd = {
+                    if (dx > SwipeDistance.toPx()) prev() else if (dx < -SwipeDistance.toPx()) next()
+                },
+            ) { change, d -> change.consume(); dx += d }
+        }
+        .pointerInput(Unit) { detectTapGestures(onLongPress = { hold() }) }
+}
+
+/** "This week", "Last week", or the dates, e.g. "1–7 Dec" / "29 Dec – 4 Jan". */
+private fun weekTitle(offset: Int, w: WeekStats): String = when (offset) {
+    0 -> "This week"
+    -1 -> "Last week"
+    else -> {
+        val a = w.dayStarts[0]; val b = w.dayStarts[6]
+        val sameMonth = SimpleDateFormat("MM", Locale.getDefault()).let { it.format(Date(a)) == it.format(Date(b)) }
+        if (sameMonth) SimpleDateFormat("d", Locale.getDefault()).format(Date(a)) + "–" + fmtShortDay(b)
+        else fmtShortDay(a) + " – " + fmtShortDay(b)
+    }
+}
+
+private fun fmtShortDay(ms: Long): String = SimpleDateFormat("d MMM", Locale.getDefault()).format(Date(ms))
+private fun fmtMonth(ms: Long): String = SimpleDateFormat("MMMM yyyy", Locale.getDefault()).format(Date(ms))
+
+/**
+ * The playtime chart on a player card. Week view: swipe left/right for newer/older weeks.
+ * Long-press switches to the month view, which also swipes; tapping a week there opens that week.
+ */
+@Composable
+fun PlaytimeChart(key: String, log: PlayLog) {
+    var monthMode by rememberSaveable(key) { mutableStateOf(false) }
+    var weekOff by rememberSaveable(key) { mutableIntStateOf(0) }
+    var monthOff by rememberSaveable(key) { mutableIntStateOf(0) }
+    // Which view and page to show; the slide direction follows the change in page.
+    val page = if (monthMode) Page(true, monthOff) else Page(false, weekOff)
+    AnimatedContent(
+        targetState = page,
+        transitionSpec = {
+            val spec = if (initialState.month != targetState.month) {
+                // Switching between week and month: a quick cross-fade with a slight zoom.
+                (fadeIn(tween(CARD_ANIM_MS, easing = CardEasing)) + scaleIn(tween(CARD_ANIM_MS, easing = CardEasing), initialScale = 0.96f))
+                    .togetherWith(fadeOut(tween(CARD_ANIM_MS / 2)))
+            } else {
+                val older = targetState.offset < initialState.offset
+                (slideInHorizontally(tween(CARD_ANIM_MS, easing = CardEasing)) { w -> if (older) -w else w } +
+                    fadeIn(tween(CARD_ANIM_MS)))
+                    .togetherWith(
+                        slideOutHorizontally(tween(CARD_ANIM_MS, easing = CardEasing)) { w -> if (older) w else -w } +
+                            fadeOut(tween(CARD_ANIM_MS / 2))
+                    )
+            }
+            spec.using(SizeTransform(clip = true) { _, _ -> tween(CARD_ANIM_MS, easing = CardEasing) })
+        },
+        label = "playtime",
+    ) { p ->
+        if (!p.month) {
+            val w = remember(log, p.offset) { log.week(p.offset) }
+            Box(
+                Modifier.swipeAndHold(
+                    onPrev = { if (weekOff > log.firstWeek) weekOff-- },
+                    onNext = { if (weekOff < 0) weekOff++ },
+                    onHold = { monthOff = monthOffsetOf(w.dayStarts[3]); monthMode = true },
+                )
+            ) { WeekBars(w, weekTitle(p.offset, w)) { monthOff = monthOffsetOf(w.dayStarts[3]); monthMode = true } }
+        } else {
+            val ms = remember(log, p.offset) { log.month(p.offset) }
+            Box(
+                Modifier.swipeAndHold(
+                    onPrev = { if (monthOff > log.firstMonth) monthOff-- },
+                    onNext = { if (monthOff < 0) monthOff++ },
+                    onHold = { monthMode = false },
+                )
+            ) {
+                MonthGrid(ms, focused = weekOff) { off ->
+                    weekOff = off.coerceIn(log.firstWeek, 0)
+                    monthMode = false
+                }
+            }
+        }
+    }
+}
+
+private data class Page(val month: Boolean, val offset: Int)
+
+/** Month offset (0 = this month) of the month holding [t]. A week belongs to the month of its Thursday. */
+private fun monthOffsetOf(t: Long): Int {
+    val a = java.util.Calendar.getInstance().apply { timeInMillis = t }
+    val b = java.util.Calendar.getInstance()
+    return (a.get(java.util.Calendar.YEAR) - b.get(java.util.Calendar.YEAR)) * 12 +
+        a.get(java.util.Calendar.MONTH) - b.get(java.util.Calendar.MONTH)
+}
+
+/**
+ * A month as a calendar: one row per week, each day shaded by how long they played, the week's total
+ * on the right. Tapping a row opens that week. The week last looked at is outlined.
+ */
+@Composable
+private fun MonthGrid(ms: MonthStats, focused: Int, onWeek: (Int) -> Unit) = Column {
+    val dim = MaterialTheme.colorScheme.onSurfaceVariant
+    val peak = maxOf(1L, ms.weeks.maxOf { it.dayMs.max() })
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(fmtMonth(ms.monthStart), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+        Text(fmtDur(ms.totalMs), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+        Text(" · ${ms.sessions} ${if (ms.sessions == 1) "session" else "sessions"}", style = MaterialTheme.typography.bodyMedium, color = dim)
+    }
+    Spacer(Modifier.height(Gap.Block))
+    Row(Modifier.padding(horizontal = 6.dp)) {
+        for (d in listOf("M", "T", "W", "T", "F", "S", "S"))
+            Text(d, Modifier.weight(1f), fontSize = 11.sp, color = dim, textAlign = TextAlign.Center)
+        Spacer(Modifier.width(MonthTotalW))
+    }
+    Spacer(Modifier.height(Gap.Line))
+    for (wk in ms.weeks) {
+        val future = wk.weekOffset > 0
+        val isFocused = wk.weekOffset == focused
+        Row(
+            Modifier.fillMaxWidth().padding(vertical = 2.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (isFocused) SelectBg else Color.Transparent)
+                .border(1.dp, if (isFocused) DetailLine else Color.Transparent, RoundedCornerShape(10.dp))
+                .clickable(enabled = !future) { onWeek(wk.weekOffset) }
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            for (i in 0 until 7) Box(Modifier.weight(1f).padding(2.dp).aspectRatio(1f), contentAlignment = Alignment.Center) {
+                val f = (wk.dayMs[i].toFloat() / peak).coerceIn(0f, 1f)
+                Box(
+                    Modifier.fillMaxSize().background(
+                        if (wk.dayMs[i] > 0) Color.White.copy(alpha = 0.12f + 0.78f * f) else Color(0xFF1C1C1C),
+                        RoundedCornerShape(6.dp),
+                    )
+                )
+                Text(
+                    SimpleDateFormat("d", Locale.getDefault()).format(Date(wk.dayStarts[i])), fontSize = 11.sp,
+                    color = when {
+                        !wk.inMonth[i] -> dim.copy(alpha = 0.35f)
+                        f > 0.55f -> Color.Black
+                        else -> MaterialTheme.colorScheme.onSurface
+                    },
+                    fontWeight = if (f > 0.55f) FontWeight.SemiBold else FontWeight.Normal,
+                )
+            }
+            Text(
+                if (future) "" else fmtDur(wk.totalMs), Modifier.width(MonthTotalW), fontSize = 12.sp,
+                textAlign = TextAlign.End, fontWeight = FontWeight.SemiBold,
+                color = if (wk.totalMs > 0) MaterialTheme.colorScheme.onSurface else dim,
+            )
+        }
+    }
+}
+
+private val MonthTotalW = 64.dp
+
+@Composable
+fun MemberCard(
+    m: MemberStats, onlineNow: Boolean, expanded: Boolean, onToggle: () -> Unit,
+    onMerge: () -> Unit, onSplit: () -> Unit,
+) {
+    val dim = MaterialTheme.colorScheme.onSurfaceVariant
+    // Collapsed by default: tap the header to show the full stats. Only one card is open at a time.
+    val chevron by animateFloatAsState(if (expanded) 180f else 0f, tween(CARD_ANIM_MS, easing = CardEasing), label = "chevron")
     Panel {
         Column(
             Modifier.fillMaxWidth()
                 .clip(RoundedCornerShape(8.dp))
-                .clickable { expanded = !expanded },
+                .clickable(onClick = onToggle),
         ) {
             // Header: name, Online now tag and arrow only, with room around the tag.
             Row(Modifier.heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -328,6 +467,17 @@ fun MemberCard(m: MemberStats, onlineNow: Boolean, onMerge: () -> Unit, onSplit:
                     m.name, Modifier.weight(1f).padding(end = Gap.Block), style = MaterialTheme.typography.titleMedium,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
+                // Total playtime while collapsed; it fades out as the card opens (the full stats show it).
+                AnimatedVisibility(
+                    visible = !expanded,
+                    enter = fadeIn(tween(CARD_ANIM_MS, easing = CardEasing)),
+                    exit = fadeOut(tween(CARD_ANIM_MS / 2, easing = FastOutLinearInEasing)),
+                ) {
+                    Text(
+                        fmtDur(m.totalMs), Modifier.padding(end = if (onlineNow) Gap.Block else 0.dp),
+                        style = MaterialTheme.typography.bodyMedium, color = dim, maxLines = 1,
+                    )
+                }
                 if (onlineNow) OnlinePill()
                 Text(
                     "▾", Modifier.padding(start = Gap.Block).rotate(chevron),
@@ -337,10 +487,12 @@ fun MemberCard(m: MemberStats, onlineNow: Boolean, onMerge: () -> Unit, onSplit:
         }
         AnimatedVisibility(
             visible = expanded,
-            enter = expandVertically(tween(CARD_ANIM_MS, easing = FastOutSlowInEasing), expandFrom = Alignment.Top) +
-                fadeIn(tween(CARD_ANIM_MS)),
-            exit = shrinkVertically(tween(CARD_ANIM_MS - 40, easing = FastOutSlowInEasing), shrinkTowards = Alignment.Top) +
-                fadeOut(tween(CARD_ANIM_MS - 80)),
+            // Height and fade share one smooth ease-in-out curve; the fade runs a little shorter so the
+            // content is fully visible while the card is still settling (and gone before it closes).
+            enter = expandVertically(tween(CARD_ANIM_MS, easing = CardEasing), expandFrom = Alignment.Top) +
+                fadeIn(tween(CARD_ANIM_MS * 2 / 3, delayMillis = CARD_ANIM_MS / 6, easing = LinearOutSlowInEasing)),
+            exit = shrinkVertically(tween(CARD_ANIM_MS, easing = CardEasing), shrinkTowards = Alignment.Top) +
+                fadeOut(tween(CARD_ANIM_MS / 2, easing = FastOutLinearInEasing)),
         ) {
             Column(Modifier.padding(top = Gap.Block)) {
                 Text(
@@ -365,7 +517,7 @@ fun MemberCard(m: MemberStats, onlineNow: Boolean, onMerge: () -> Unit, onSplit:
                 val weekSessions = w.daySessions.sum()
                 Stat("This week", "${fmtDur(weekMs)} · $weekSessions ${if (weekSessions == 1) "session" else "sessions"}")
                 Spacer(Modifier.height(Gap.Block))
-                WeekBars(w)
+                PlaytimeChart(m.name, m.log)
                 Spacer(Modifier.height(Gap.Block))
                 Text("All time", style = MaterialTheme.typography.labelLarge)
                 Stat("Total time", fmtDur(m.totalMs))
@@ -384,8 +536,11 @@ fun MemberCard(m: MemberStats, onlineNow: Boolean, onMerge: () -> Unit, onSplit:
     }
 }
 
-/** Open/close time for a player card: quick, but long enough to follow. */
-private const val CARD_ANIM_MS = 220
+/** Open/close time for a player card: smooth to follow, not sluggish. */
+private const val CARD_ANIM_MS = 320
+
+/** Gentle start and gentle stop (cubic ease-in-out), so the motion never looks like it jumps. */
+private val CardEasing = CubicBezierEasing(0.65f, 0f, 0.35f, 1f)
 
 /**
  * Picks which other members belong to the same person as [base], and the name to show for them.
@@ -453,6 +608,9 @@ fun LazyListScope.historyItems(
     onClear: () -> Unit,
     onMerge: (MemberStats) -> Unit,
     onSplit: (MemberStats) -> Unit,
+    openCard: String?,
+    onOpenCard: (String?) -> Unit,
+    storageBytes: Long?,
 ) {
     val status = (live as? UiState.Ok)?.s
     // One source of truth for "online now": the same live check the header uses. Online members first.
@@ -476,6 +634,11 @@ fun LazyListScope.historyItems(
                             else "",
                         style = MaterialTheme.typography.bodySmall, color = dim,
                     )
+                    // Everything is stored on this phone; show how much room it takes.
+                    if (storageBytes != null) Text(
+                        "Storage " + android.text.format.Formatter.formatShortFileSize(LocalContext.current, storageBytes),
+                        Modifier.padding(top = Gap.Line), style = MaterialTheme.typography.bodySmall, color = dim,
+                    )
                 }
                 Switch(checked = recording, onCheckedChange = onRecord)
             }
@@ -495,7 +658,16 @@ fun LazyListScope.historyItems(
             }
         }
     }
-    items(members, key = { "m:" + it.first.name }) { (m, on) -> MemberCard(m, on, { onMerge(m) }, { onSplit(m) }) }
+    items(members, key = { "m:" + it.first.name }) { (m, on) ->
+        // animateItem slides the cards below smoothly when one opens or closes, instead of jumping.
+        Box(Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null, placementSpec = tween(CARD_ANIM_MS, easing = CardEasing))) {
+            MemberCard(
+                m, on, expanded = openCard == m.name,
+                onToggle = { onOpenCard(if (openCard == m.name) null else m.name) },
+                onMerge = { onMerge(m) }, onSplit = { onSplit(m) },
+            )
+        }
+    }
 }
 
 /**

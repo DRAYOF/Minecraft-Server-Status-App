@@ -12,8 +12,8 @@ android {
         targetSdk = 34
         // Raise versionCode for every new version: Android only installs an update over the
         // old app when the number is the same or higher.
-        versionCode = 21
-        versionName = "2.2.3"
+        versionCode = 23
+        versionName = "2.3"
     }
     // Every build must be signed with the SAME key, or Android refuses to install it over the
     // old version (you'd have to uninstall and lose data). The "Build APK" workflow supplies the
@@ -29,6 +29,11 @@ android {
                 keyPassword = System.getenv("MC_KEYSTORE_PASSWORD")
             }
         }
+    }
+    buildTypes {
+        // The app ships as the "debug" build (signed with our own key above). Turning off the
+        // debuggable flag lets Android run it at full speed, so animations hold a steady frame rate.
+        getByName("debug") { isDebuggable = false }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
