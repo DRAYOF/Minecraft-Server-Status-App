@@ -117,7 +117,15 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         TimeFmt.init(this)
-        if (savedInstanceState == null) handleIntent(intent)
+        if (savedInstanceState == null) {
+            handleIntent(intent)
+            // Auto backup: every app open by default; otherwise make sure the next timed one is planned.
+            val app = applicationContext
+            Thread {
+                if (AutoBackup.mode(app) == AutoBackup.MODE_OPEN) AutoBackup.run(app)
+                AutoBackup.schedule(app)
+            }.start()
+        }
         setContent {
             MaterialTheme(colorScheme = BwScheme) {
                 Surface(Modifier.fillMaxSize(), color = Black) { App() }
@@ -616,21 +624,10 @@ fun SettingsScreen(onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     fun toast(msg: String) = Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
-    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        busy = true
-        scope.launch {
-            val r = withContext(Dispatchers.IO) {
-                runCatching {
-                    val text = Backup.export(ctx)
-                    ctx.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(text.toByteArray()) }
-                }
-            }
-            busy = false
-            toast(r.fold({ "Backup saved" }, { "Backup failed: ${it.message}" }))
-        }
-    }
     var pendingImport by remember { mutableStateOf<Uri?>(null) }
+    val showLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+        r.data?.data?.let { pendingImport = it }
+    }
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) pendingImport = uri
     }
@@ -836,14 +833,40 @@ fun SettingsScreen(onBack: () -> Unit) {
         Panel {
             Text("Backup", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(Gap.Block))
+            var bMode by remember { mutableIntStateOf(AutoBackup.mode(ctx)) }
+            var bHour by remember { mutableIntStateOf(AutoBackup.hour(ctx)) }
+            var bEvery by remember { mutableIntStateOf(AutoBackup.everyHours(ctx)) }
+            fun plan(m: Int = bMode, h: Int = bHour, e: Int = bEvery) {
+                bMode = m; bHour = h; bEvery = e; AutoBackup.setPlan(ctx, m, h, e)
+            }
+            Text("Auto backup", color = Dim)
+            Spacer(Modifier.height(Gap.Item))
+            ChoiceRow(listOf(AutoBackup.MODE_OPEN to "App open", AutoBackup.MODE_DAILY to "Daily", AutoBackup.MODE_EVERY to "Interval"), bMode) { plan(m = it) }
+            when (bMode) {
+                AutoBackup.MODE_DAILY -> HourStepper("Time", bHour) { plan(h = it) }
+                AutoBackup.MODE_EVERY -> {
+                    Spacer(Modifier.height(Gap.Item))
+                    ChoiceRow(listOf(1 to "1h", 6 to "6h", 12 to "12h", 24 to "24h"), bEvery) { plan(e = it) }
+                }
+            }
+            val last = AutoBackup.last(ctx)
+            Text(
+                (if (last > 0) "Last " + TimeFmt.dateTime(last) else "No backup yet") + " · " + AutoBackup.folderLabel(ctx),
+                Modifier.padding(top = Gap.Item), style = MaterialTheme.typography.bodySmall, color = Dim,
+            )
+            Spacer(Modifier.height(Gap.Block))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Gap.Item)) {
                 Button(
                     onClick = {
-                        val day = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
-                        exportLauncher.launch("mc-status-backup-$day.json")
+                        // Opens the phone's file browser in the backup folder. Picking a file there offers to restore it.
+                        val open = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                        if (Build.VERSION.SDK_INT >= 26) open.putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, AutoBackup.folderUri())
+                        runCatching { showLauncher.launch(open) }.onFailure {
+                            runCatching { ctx.startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS)) }
+                        }
                     },
                     enabled = !busy, modifier = Modifier.weight(1f),
-                ) { Text("Save backup") }
+                ) { Text("Show backup") }
                 OutlinedButton(
                     onClick = { importLauncher.launch(arrayOf("application/json", "application/octet-stream", "text/plain")) },
                     enabled = !busy, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, LineColor),

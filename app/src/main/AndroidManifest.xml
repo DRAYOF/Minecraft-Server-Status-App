@@ -30,6 +30,7 @@
                 android:value="Polls Minecraft servers to notify about player joins and leaves" />
         </service>
         <receiver android:name=".PollAlarmReceiver" android:exported="false" />
+        <receiver android:name=".BackupAlarmReceiver" android:exported="false" />
         <receiver android:name=".BootReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
