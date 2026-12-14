@@ -20,6 +20,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
@@ -330,11 +331,14 @@ fun App() {
             var mergeBase by remember(sel.id) { mutableStateOf<MemberStats?>(null) }
             var mergeError by remember(sel.id) { mutableStateOf<String?>(null) }
             var splitTarget by remember(sel.id) { mutableStateOf<MemberStats?>(null) }
+            var openCard by rememberSaveable(sel.id) { mutableStateOf<String?>(null) } // the one open player card
             val historyBlock: LazyListScope.() -> Unit = {
                 historyItems(
                     hist, sel.record, st, { on -> setRecord(sel.id, on) }, { confirmClear = true },
                     onMerge = { mergeError = null; mergeBase = it },
                     onSplit = { splitTarget = it },
+                    openCard = openCard,
+                    onOpenCard = { openCard = it },
                 )
             }
             when (st) {

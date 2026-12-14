@@ -30,6 +30,11 @@ android {
             }
         }
     }
+    buildTypes {
+        // The app ships as the "debug" build (signed with our own key above). Turning off the
+        // debuggable flag lets Android run it at full speed, so animations hold a steady frame rate.
+        getByName("debug") { isDebuggable = false }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

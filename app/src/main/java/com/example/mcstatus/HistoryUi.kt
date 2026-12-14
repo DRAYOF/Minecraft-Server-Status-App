@@ -1,7 +1,9 @@
 package com.example.mcstatus
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -269,16 +271,18 @@ private fun SessionRow(p: PlaySession) {
 }
 
 @Composable
-fun MemberCard(m: MemberStats, onlineNow: Boolean, onMerge: () -> Unit, onSplit: () -> Unit) {
+fun MemberCard(
+    m: MemberStats, onlineNow: Boolean, expanded: Boolean, onToggle: () -> Unit,
+    onMerge: () -> Unit, onSplit: () -> Unit,
+) {
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
-    // Collapsed by default: tap the header to show the full stats. Remembered per member.
-    var expanded by rememberSaveable(m.name) { mutableStateOf(false) }
-    val chevron by animateFloatAsState(if (expanded) 180f else 0f, tween(CARD_ANIM_MS), label = "chevron")
+    // Collapsed by default: tap the header to show the full stats. Only one card is open at a time.
+    val chevron by animateFloatAsState(if (expanded) 180f else 0f, tween(CARD_ANIM_MS, easing = CardEasing), label = "chevron")
     Panel {
         Column(
             Modifier.fillMaxWidth()
                 .clip(RoundedCornerShape(8.dp))
-                .clickable { expanded = !expanded },
+                .clickable(onClick = onToggle),
         ) {
             // Header: name, Online now tag and arrow only, with room around the tag.
             Row(Modifier.heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -295,10 +299,12 @@ fun MemberCard(m: MemberStats, onlineNow: Boolean, onMerge: () -> Unit, onSplit:
         }
         AnimatedVisibility(
             visible = expanded,
-            enter = expandVertically(tween(CARD_ANIM_MS, easing = FastOutSlowInEasing), expandFrom = Alignment.Top) +
-                fadeIn(tween(CARD_ANIM_MS)),
-            exit = shrinkVertically(tween(CARD_ANIM_MS - 40, easing = FastOutSlowInEasing), shrinkTowards = Alignment.Top) +
-                fadeOut(tween(CARD_ANIM_MS - 80)),
+            // Height and fade share one smooth ease-in-out curve; the fade runs a little shorter so the
+            // content is fully visible while the card is still settling (and gone before it closes).
+            enter = expandVertically(tween(CARD_ANIM_MS, easing = CardEasing), expandFrom = Alignment.Top) +
+                fadeIn(tween(CARD_ANIM_MS * 2 / 3, delayMillis = CARD_ANIM_MS / 6, easing = LinearOutSlowInEasing)),
+            exit = shrinkVertically(tween(CARD_ANIM_MS, easing = CardEasing), shrinkTowards = Alignment.Top) +
+                fadeOut(tween(CARD_ANIM_MS / 2, easing = FastOutLinearInEasing)),
         ) {
             Column(Modifier.padding(top = Gap.Block)) {
                 Text(
@@ -342,8 +348,11 @@ fun MemberCard(m: MemberStats, onlineNow: Boolean, onMerge: () -> Unit, onSplit:
     }
 }
 
-/** Open/close time for a player card: quick, but long enough to follow. */
-private const val CARD_ANIM_MS = 220
+/** Open/close time for a player card: smooth to follow, not sluggish. */
+private const val CARD_ANIM_MS = 320
+
+/** Gentle start and gentle stop (cubic ease-in-out), so the motion never looks like it jumps. */
+private val CardEasing = CubicBezierEasing(0.65f, 0f, 0.35f, 1f)
 
 /**
  * Picks which other members belong to the same person as [base], and the name to show for them.
@@ -411,6 +420,8 @@ fun LazyListScope.historyItems(
     onClear: () -> Unit,
     onMerge: (MemberStats) -> Unit,
     onSplit: (MemberStats) -> Unit,
+    openCard: String?,
+    onOpenCard: (String?) -> Unit,
 ) {
     val status = (live as? UiState.Ok)?.s
     // One source of truth for "online now": the same live check the header uses. Online members first.
@@ -453,7 +464,16 @@ fun LazyListScope.historyItems(
             }
         }
     }
-    items(members, key = { "m:" + it.first.name }) { (m, on) -> MemberCard(m, on, { onMerge(m) }, { onSplit(m) }) }
+    items(members, key = { "m:" + it.first.name }) { (m, on) ->
+        // animateItem slides the cards below smoothly when one opens or closes, instead of jumping.
+        Box(Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null, placementSpec = tween(CARD_ANIM_MS, easing = CardEasing))) {
+            MemberCard(
+                m, on, expanded = openCard == m.name,
+                onToggle = { onOpenCard(if (openCard == m.name) null else m.name) },
+                onMerge = { onMerge(m) }, onSplit = { onSplit(m) },
+            )
+        }
+    }
 }
 
 /**
