@@ -86,7 +86,6 @@ private fun LegendChip(color: Color, swatchW: androidx.compose.ui.unit.Dp, label
 
 @Composable
 private fun DetailRow(k: String, v: String) = InfoRow(k, AnnotatedString(v), vertical = 5.dp)
-private val UsualAmber = Color(0xFFFFB300)
 
 /**
  * This week's playtime per day as white bars, with the member's weekday average as slim orange bars once
@@ -95,7 +94,6 @@ private val UsualAmber = Color(0xFFFFB300)
 @Composable
 fun WeekBars(w: WeekStats) {
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
-    val empty = MaterialTheme.colorScheme.outlineVariant
     var sel by remember(w.dayStarts[0]) { mutableStateOf(w.today) }
     val avg = w.avgMs
     // Round the top of the scale up to a whole hour so the label is tidy.
@@ -190,56 +188,6 @@ fun WeekBars(w: WeekStats) {
             }
         }
     }
-    // Usual time online per weekday: an amber bar from average start to average end, on a
-    // midnight-to-midnight scale. Late sessions that run past midnight wrap to the top.
-    Spacer(Modifier.height(Gap.Block))
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("Usually online", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
-        Box(Modifier.size(10.dp).background(UsualAmber))
-        Text(" Typical time of day", fontSize = 11.sp, color = dim)
-    }
-    Spacer(Modifier.height(6.dp))
-    Row {
-        Box(Modifier.width(34.dp).height(150.dp)) {
-            for (h in listOf(0, 6, 12, 18, 24)) Text(
-                TimeFmt.axis(h % 24).let { if (h == 24) TimeFmt.axis(0) else it }, fontSize = 10.sp, color = dim,
-                modifier = Modifier.offset(y = (150 * h / 24 - (if (h == 24) 12 else if (h == 0) 0 else 6)).dp),
-            )
-        }
-        Column(Modifier.weight(1f)) {
-            Canvas(
-                Modifier.fillMaxWidth().height(150.dp).pointerInput(w) {
-                    detectTapGestures { o -> sel = (o.x / (size.width / 7f)).toInt().coerceIn(0, 6) }
-                }
-            ) {
-                val slot = size.width / 7f
-                val barW = slot * 0.5f
-                for (h in listOf(0, 6, 12, 18, 24)) {
-                    val y = size.height * h / 24f
-                    drawLine(empty, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
-                }
-                for (i in 0 until 7) {
-                    val st = w.usualStart[i]
-                    if (st < 0) continue
-                    val x = i * slot + (slot - barW) / 2f
-                    val c = UsualAmber.copy(alpha = if (i == sel) 1f else 0.65f)
-                    val end = st + maxOf(w.usualLen[i], 10)
-                    fun seg(a: Int, b: Int) = drawRect(
-                        c, Offset(x, size.height * a / 1440f), Size(barW, maxOf(2f, size.height * (b - a) / 1440f)),
-                    )
-                    seg(st, minOf(end, 1440))
-                    if (end > 1440) seg(0, end - 1440)
-                }
-            }
-            Row(Modifier.fillMaxWidth().padding(top = 2.dp)) {
-                for (i in 0 until 7) Text(
-                    fmtWeekday(w.dayStarts[i]), Modifier.weight(1f), fontSize = 10.sp, textAlign = TextAlign.Center,
-                    color = if (i == sel) MaterialTheme.colorScheme.onSurface else dim,
-                    fontWeight = if (i == w.today) FontWeight.Bold else FontWeight.Normal,
-                )
-            }
-        }
-    }
     // Breakdown for the tapped day.
     Spacer(Modifier.height(Gap.Block))
     val dayName = fmtFullWeekday(w.dayStarts[sel])
@@ -292,21 +240,31 @@ fun WeekBars(w: WeekStats) {
                 style = MaterialTheme.typography.bodySmall, color = dim,
             )
         }
-        if (w.usualStart[sel] >= 0) {
-            Spacer(Modifier.height(Gap.Line))
-            InfoRow(
-                "Usually on ${dayName}s",
-                buildAnnotatedString {
-                    withStyle(SpanStyle(color = UsualAmber, fontWeight = FontWeight.SemiBold)) {
-                        append(TimeFmt.clock(w.usualStart[sel]) + "–" + TimeFmt.clock(w.usualStart[sel] + w.usualLen[sel]))
-                    }
-                },
-                vertical = 4.dp,
-            )
-        } else {
-            Text("No usual time yet", style = MaterialTheme.typography.bodySmall, color = dim,
-                modifier = Modifier.padding(top = Gap.Item))
+        // Every session started on this day, earliest first.
+        val list = w.daySpans[sel]
+        if (list.isNotEmpty()) {
+            Spacer(Modifier.height(Gap.Item))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(DetailLine))
+            Spacer(Modifier.height(Gap.Item))
+            for (p in list) SessionRow(p)
         }
+    }
+}
+
+/** One session: start to end on the left, time played on the right. Green while still playing. */
+@Composable
+private fun SessionRow(p: PlaySession) {
+    val dim = MaterialTheme.colorScheme.onSurfaceVariant
+    Row(Modifier.fillMaxWidth().padding(vertical = Gap.Line), verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            Modifier.size(6.dp).background(if (p.open) OnlineGreen else Color.White.copy(alpha = 0.42f), RoundedCornerShape(3.dp))
+        )
+        Text(
+            TimeFmt.time(p.start) + " – " + (if (p.open) "now" else TimeFmt.time(p.end)),
+            Modifier.weight(1f).padding(start = Gap.Item),
+            style = MaterialTheme.typography.bodyMedium, color = if (p.open) OnlineGreen else dim,
+        )
+        Text(fmtDur(p.playedMs), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
     }
 }
 

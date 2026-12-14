@@ -78,6 +78,10 @@ object TimeFmt {
         return "%d:%02d %s".format(h12, m % 60, if (h < 12) "AM" else "PM")
     }
 
+    /** Time of day for a timestamp, e.g. "14:05" or "2:05 PM". */
+    fun time(ms: Long): String =
+        SimpleDateFormat(if (use24h.value) "HH:mm" else "h:mm a", Locale.getDefault()).format(Date(ms))
+
     /** A whole hour, e.g. "14:00" or "2 PM". */
     fun hour(h: Int): String {
         val x = ((h % 24) + 24) % 24
