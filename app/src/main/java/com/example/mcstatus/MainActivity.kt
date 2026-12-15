@@ -580,7 +580,7 @@ fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> 
                 if (!s.fullPlayerList && s.online > 0) {
                     Spacer(Modifier.height(Gap.Block))
                     Text(
-                        "Sample only (enable-query is off)",
+                        if (s.queryWorks) "Sample only (query missed, retrying)" else "Sample only (enable-query is off)",
                         style = MaterialTheme.typography.bodySmall, color = Dim,
                     )
                 }
