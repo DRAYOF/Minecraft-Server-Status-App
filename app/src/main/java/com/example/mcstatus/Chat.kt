@@ -48,8 +48,9 @@ object ChatApi {
     /** Lines newer than [after]. Throws with a plain-English message on failure. */
     /** [everyMs] > 0: the Chat screen is open and active; the mod then checks in this often too. */
     fun fetch(ctx: android.content.Context, after: Long, everyMs: Long): ChatPage {
-        val base = Cloud.url(ctx)
-        val token = Cloud.token(ctx)
+        // Always your personal tracker, never the shared one (an invite doesn't include chat).
+        val base = Cloud.chatUrl(ctx)
+        val token = Cloud.chatToken(ctx)
         val r = JSONObject(Cloud.call("GET", "$base/api/chat?after=$after" + (if (everyMs > 0) "&fast=1&every=$everyMs" else ""), token, null))
         val arr = r.optJSONArray("lines")
         val lines = (0 until (arr?.length() ?: 0)).map { i ->
@@ -72,7 +73,7 @@ object ChatApi {
     /** Queues a chat line or /command for the game. Returns the message id. Throws with a plain-English message. */
     fun send(ctx: android.content.Context, text: String, server: String): Long {
         val body = JSONObject().put("text", text).put("server", server).toString()
-        return JSONObject(Cloud.call("POST", "${Cloud.url(ctx)}/api/chat/send", Cloud.token(ctx), body)).optLong("id")
+        return JSONObject(Cloud.call("POST", "${Cloud.chatUrl(ctx)}/api/chat/send", Cloud.chatToken(ctx), body)).optLong("id")
     }
 }
 
@@ -90,7 +91,7 @@ fun ChatScreen(onBack: () -> Unit) {
     var loaded by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val list = rememberLazyListState()
-    val setUp = Cloud.enabled(ctx)
+    val setUp = Cloud.chatReady(ctx)
     var draft by remember { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
     var lastSentId by remember { mutableLongStateOf(0L) }

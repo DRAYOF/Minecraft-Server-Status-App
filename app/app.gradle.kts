@@ -15,6 +15,28 @@ android {
         versionCode = 25
         versionName = "2.4"
     }
+    // Two builds from the same code:
+    //   dev    = the owner's app: own tracker address + token, makes invite codes, up to 6 servers.
+    //   public = for everyone else: joins the shared tracker with a one-time invite code, up to 2 servers.
+    // Neither APK holds a secret. Making codes needs the owner's tracker token, typed into the dev
+    // app at runtime and checked by the Worker, so taking an APK apart gives nobody that power.
+    // Same applicationId and key, so either one installs over the current app without losing data.
+    flavorDimensions += "build"
+    productFlavors {
+        create("dev") {
+            dimension = "build"
+            versionNameSuffix = "-dev"
+            buildConfigField("boolean", "DEV", "true")
+            buildConfigField("int", "MAX_SERVERS", "6")
+            manifestPlaceholders["appLabel"] = "MC Status Dev"
+        }
+        create("public") {
+            dimension = "build"
+            buildConfigField("boolean", "DEV", "false")
+            buildConfigField("int", "MAX_SERVERS", "2")
+            manifestPlaceholders["appLabel"] = "MC Status"
+        }
+    }
     // Every build must be signed with the SAME key, or Android refuses to install it over the
     // old version (you'd have to uninstall and lose data). The "Build APK" workflow supplies the
     // key from the KEYSTORE_BASE64 / KEYSTORE_PASSWORD repository secrets. See README.
@@ -40,7 +62,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; buildConfig = true }
 }
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2024.09.00"))

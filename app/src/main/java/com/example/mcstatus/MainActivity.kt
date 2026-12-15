@@ -325,7 +325,7 @@ fun App() {
                     Text(if (refreshing) "Refreshing…" else "↻ Refresh")
                 }
                 TextButton(onClick = { showSettings = true }) { Text("Settings") }
-                if (Cloud.synced(ctx)) TextButton(onClick = { showChat = true }) { Text("Chat") }
+                if (Cloud.chatReady(ctx)) TextButton(onClick = { showChat = true }) { Text("Chat") }
             }
             if (servers.isEmpty()) Text("No servers yet.", color = Dim)
             LazyColumn(verticalArrangement = Arrangement.spacedBy(Gap.Card)) {
@@ -817,21 +817,30 @@ fun SettingsScreen(onBack: () -> Unit) {
             }
         }
 
-        if (cloudOn) Panel {
+        // Game chat always runs on your own tracker. Dev build: the one set below. Public build: add it here.
+        var chatTick by remember { mutableIntStateOf(0) }
+        val chatOn = remember(cloudOn, chatTick) { Cloud.chatReady(ctx) }
+        if (chatOn || !BuildConfig.DEV) Panel {
             Text("Game chat", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(Gap.Block))
-            Text("Speed")
-            Spacer(Modifier.height(Gap.Item))
-            ChoiceRow(listOf(1 to "1s", 2 to "2s", 3 to "3s", 5 to "5s"), cfg.chatPollSec) {
-                set(cfg.copy(chatPollSec = it))
+            if (!BuildConfig.DEV) {
+                ChatConnect(chatOn) { chatTick++ }
+                if (chatOn) Spacer(Modifier.height(Gap.Block))
             }
-            Text(chatSpeedNote(cfg.chatPollSec), Modifier.padding(top = Gap.Item),
-                style = MaterialTheme.typography.bodySmall, color = Dim)
-            Spacer(Modifier.height(Gap.Block))
-            Text("Slow down after")
-            Spacer(Modifier.height(Gap.Item))
-            ChoiceRow(listOf(5 to "5m", 10 to "10m", 30 to "30m", 0 to "Never"), cfg.chatIdleMin) {
-                set(cfg.copy(chatIdleMin = it))
+            if (chatOn) {
+                Text("Speed")
+                Spacer(Modifier.height(Gap.Item))
+                ChoiceRow(listOf(1 to "1s", 2 to "2s", 3 to "3s", 5 to "5s"), cfg.chatPollSec) {
+                    set(cfg.copy(chatPollSec = it))
+                }
+                Text(chatSpeedNote(cfg.chatPollSec), Modifier.padding(top = Gap.Item),
+                    style = MaterialTheme.typography.bodySmall, color = Dim)
+                Spacer(Modifier.height(Gap.Block))
+                Text("Slow down after")
+                Spacer(Modifier.height(Gap.Item))
+                ChoiceRow(listOf(5 to "5m", 10 to "10m", 30 to "30m", 0 to "Never"), cfg.chatIdleMin) {
+                    set(cfg.copy(chatIdleMin = it))
+                }
             }
         }
 
@@ -873,49 +882,54 @@ fun SettingsScreen(onBack: () -> Unit) {
             ) { set(cfg.copy(slowOnSaver = it)) }
         }
 
-        Panel {
-            Text("Playtime tracker", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(Gap.Block))
-            var cUrl by remember { mutableStateOf(Cloud.url(ctx)) }
-            var cToken by remember { mutableStateOf(Cloud.token(ctx)) }
-            var cStatus by remember { mutableStateOf(Cloud.status(ctx)) }
-            var cBusy by remember { mutableStateOf(false) }
-            OutlinedTextField(
-                cUrl, { cUrl = it }, Modifier.fillMaxWidth(), singleLine = true,
-                label = { Text("Tracker address") },
-                placeholder = { Text("mc-status-tracker.NAME.workers.dev") },
-            )
-            Spacer(Modifier.height(Gap.Item))
-            OutlinedTextField(
-                cToken, { cToken = it }, Modifier.fillMaxWidth(), singleLine = true,
-                label = { Text("Token") },
-                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
-            )
-            Spacer(Modifier.height(Gap.Block))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Gap.Item)) {
-                Button(
-                    onClick = {
-                        Cloud.save(ctx, cUrl, cToken)
-                        cUrl = Cloud.url(ctx)
-                        cBusy = true
-                        scope.launch {
-                            withContext(Dispatchers.IO) { runCatching { Cloud.sync(ctx) } }
-                            cStatus = Cloud.status(ctx)
-                            cloudOn = Cloud.synced(ctx)
-                            cBusy = false
-                        }
-                    },
-                    enabled = !cBusy && cUrl.isNotBlank() && cToken.isNotBlank(), modifier = Modifier.weight(1f),
-                ) { Text(if (cBusy) "Syncing…" else "Save & sync") }
-                if (Cloud.enabled(ctx)) OutlinedButton(
-                    onClick = { Cloud.save(ctx, "", ""); cUrl = ""; cToken = ""; cStatus = "Tracker off."; cloudOn = false },
-                    enabled = !cBusy, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, LineColor),
-                ) { Text("Turn off") }
-            }
-            if (cStatus.isNotBlank()) {
+        if (BuildConfig.DEV) {
+            Panel {
+                Text("Playtime tracker", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(Gap.Block))
+                var cUrl by remember { mutableStateOf(Cloud.url(ctx)) }
+                var cToken by remember { mutableStateOf(Cloud.token(ctx)) }
+                var cStatus by remember { mutableStateOf(Cloud.status(ctx)) }
+                var cBusy by remember { mutableStateOf(false) }
+                OutlinedTextField(
+                    cUrl, { cUrl = it }, Modifier.fillMaxWidth(), singleLine = true,
+                    label = { Text("Tracker address") },
+                    placeholder = { Text("mc-status-tracker.NAME.workers.dev") },
+                )
                 Spacer(Modifier.height(Gap.Item))
-                Text(cStatus, style = MaterialTheme.typography.bodySmall, color = Dim)
+                OutlinedTextField(
+                    cToken, { cToken = it }, Modifier.fillMaxWidth(), singleLine = true,
+                    label = { Text("Token") },
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                )
+                Spacer(Modifier.height(Gap.Block))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Gap.Item)) {
+                    Button(
+                        onClick = {
+                            Cloud.save(ctx, cUrl, cToken)
+                            cUrl = Cloud.url(ctx)
+                            cBusy = true
+                            scope.launch {
+                                withContext(Dispatchers.IO) { runCatching { Cloud.sync(ctx) } }
+                                cStatus = Cloud.status(ctx)
+                                cloudOn = Cloud.synced(ctx)
+                                cBusy = false
+                            }
+                        },
+                        enabled = !cBusy && cUrl.isNotBlank() && cToken.isNotBlank(), modifier = Modifier.weight(1f),
+                    ) { Text(if (cBusy) "Syncing…" else "Save & sync") }
+                    if (Cloud.enabled(ctx)) OutlinedButton(
+                        onClick = { Cloud.save(ctx, "", ""); cUrl = ""; cToken = ""; cStatus = "Tracker off."; cloudOn = false },
+                        enabled = !cBusy, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, LineColor),
+                    ) { Text("Turn off") }
+                }
+                if (cStatus.isNotBlank()) {
+                    Spacer(Modifier.height(Gap.Item))
+                    Text(cStatus, style = MaterialTheme.typography.bodySmall, color = Dim)
+                }
             }
+            if (cloudOn) InvitesPanel()
+        } else {
+            JoinPanel(cloudOn) { cloudOn = Cloud.synced(ctx); chatTick++ }
         }
 
         Panel {
@@ -1089,5 +1103,210 @@ fun ChoiceRow(options: List<Pair<Int, String>>, selected: Int, onPick: (Int) -> 
                     border = BorderStroke(1.dp, LineColor)) { Text(label) }
             }
         }
+    }
+}
+
+
+/** Public build: join the shared playtime tracker with a one-time invite code from its owner. */
+@Composable
+fun JoinPanel(joined: Boolean, onChange: () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var code by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf(if (Cloud.enabled(ctx)) Cloud.status(ctx) else "") }
+    var confirmLeave by remember { mutableStateOf(false) }
+    Panel {
+        Text("Playtime tracker", style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.height(Gap.Block))
+        if (Cloud.enabled(ctx)) {
+            Text(if (joined) "Joined" else "Joined, not synced yet")
+            Text("Up to ${Cloud.MAX_SERVERS} servers", Modifier.padding(top = Gap.Line),
+                style = MaterialTheme.typography.bodySmall, color = Dim)
+            Spacer(Modifier.height(Gap.Block))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Gap.Item)) {
+                Button(onClick = {
+                    busy = true
+                    scope.launch {
+                        withContext(Dispatchers.IO) { runCatching { Cloud.sync(ctx) } }
+                        status = Cloud.status(ctx); busy = false; onChange()
+                    }
+                }, enabled = !busy, modifier = Modifier.weight(1f)) { Text(if (busy) "Syncing…" else "Sync") }
+                OutlinedButton(onClick = { confirmLeave = true }, enabled = !busy, modifier = Modifier.weight(1f),
+                    border = BorderStroke(1.dp, LineColor)) { Text("Leave") }
+            }
+        } else {
+            OutlinedTextField(
+                code, { code = it.uppercase().take(20) }, Modifier.fillMaxWidth(), singleLine = true,
+                label = { Text("Invite code") }, placeholder = { Text("XXXX-XXXX-XXXX") },
+            )
+            Spacer(Modifier.height(Gap.Block))
+            Button(onClick = {
+                busy = true
+                scope.launch {
+                    val r = withContext(Dispatchers.IO) { runCatching { Cloud.redeem(ctx, code) } }
+                    status = r.exceptionOrNull()?.let { e -> if (e is Exception) Cloud.explain(e) else e.toString() }
+                        ?: Cloud.status(ctx)
+                    if (r.isSuccess) code = ""
+                    busy = false; onChange()
+                }
+            }, enabled = !busy && code.count { it.isLetterOrDigit() } >= 12, modifier = Modifier.fillMaxWidth()) {
+                Text(if (busy) "Joining…" else "Join")
+            }
+        }
+        if (status.isNotBlank()) {
+            Spacer(Modifier.height(Gap.Item))
+            Text(status, style = MaterialTheme.typography.bodySmall, color = Dim)
+        }
+    }
+    if (confirmLeave) AlertDialog(
+        onDismissRequest = { confirmLeave = false },
+        containerColor = PanelColor, titleContentColor = White, textContentColor = White,
+        title = { Text("Leave the tracker?") },
+        text = { Text("You'll need a new invite code to join again. Saved history stays.") },
+        confirmButton = {
+            Row {
+                TextButton(onClick = { confirmLeave = false }) { Text("Cancel") }
+                TextButton(onClick = {
+                    confirmLeave = false
+                    Cloud.save(ctx, "", ""); status = ""; onChange()
+                }) { Text("Leave") }
+            }
+        },
+    )
+}
+
+/** Public build: your own tracker for game chat (an invite shares playtime only). */
+@Composable
+fun ChatConnect(connected: Boolean, onChange: () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var url by remember { mutableStateOf(Cloud.chatUrl(ctx)) }
+    var token by remember { mutableStateOf(Cloud.chatToken(ctx)) }
+    var busy by remember { mutableStateOf(false) }
+    var note by remember { mutableStateOf(if (connected) "Connected" else "Needs your own tracker") }
+    OutlinedTextField(
+        url, { url = it }, Modifier.fillMaxWidth(), singleLine = true,
+        label = { Text("Your tracker address") }, placeholder = { Text("mc-status-tracker.NAME.workers.dev") },
+    )
+    Spacer(Modifier.height(Gap.Item))
+    OutlinedTextField(
+        token, { token = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("Your token") },
+        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+    )
+    Spacer(Modifier.height(Gap.Block))
+    Button(onClick = {
+        busy = true
+        scope.launch {
+            val r = withContext(Dispatchers.IO) { runCatching { Cloud.connectChat(ctx, url, token) } }
+            note = r.exceptionOrNull()?.let { e -> if (e is Exception) Cloud.explain(e) else e.toString() } ?: "Connected"
+            url = Cloud.chatUrl(ctx)
+            busy = false; onChange()
+        }
+    }, enabled = !busy && url.isNotBlank() && token.isNotBlank(), modifier = Modifier.fillMaxWidth()) {
+        Text(if (busy) "Connecting…" else "Connect")
+    }
+    Text(note, Modifier.padding(top = Gap.Item), style = MaterialTheme.typography.bodySmall, color = Dim)
+}
+
+/** Dev build, owner only: make one-time invite codes and see or remove the phones that joined. */
+@Composable
+fun InvitesPanel() {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var tick by remember { mutableIntStateOf(0) }
+    val info by produceState<Pair<Boolean, SharedInfo?>>(false to null, tick) {
+        value = true to withContext(Dispatchers.IO) { Cloud.shared(ctx) }
+    }
+    var note by remember { mutableStateOf("") }
+    var newCode by remember { mutableStateOf<String?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var removing by remember { mutableStateOf<InvitedPhone?>(null) }
+    fun act(block: () -> Unit, after: () -> Unit = {}) {
+        busy = true
+        scope.launch {
+            val r = withContext(Dispatchers.IO) { runCatching(block) }
+            error = r.exceptionOrNull()?.let { e -> if (e is Exception) Cloud.explain(e) else e.toString() }
+            if (r.isSuccess) after()
+            busy = false; tick++
+        }
+    }
+    Panel {
+        val i = info.second
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("Invites", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            if (i != null) Text("${i.servers} / ${i.maxServers} servers", color = Dim)
+        }
+        Spacer(Modifier.height(Gap.Block))
+        if (i == null) {
+            Text(if (info.first) "Not available. Re-run Deploy playtime tracker." else "Loading…", color = Dim)
+        } else {
+        OutlinedTextField(note, { note = it.take(40) }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("For") })
+        Spacer(Modifier.height(Gap.Block))
+        Button(onClick = { var c = ""; act({ c = Cloud.newInvite(ctx, note) }) { newCode = c; note = "" } },
+            enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("New code") }
+        newCode?.let { c ->
+            Spacer(Modifier.height(Gap.Block))
+            Text(c, style = MaterialTheme.typography.headlineSmall, letterSpacing = 2.sp)
+            Text("Works once · 7 days", Modifier.padding(top = Gap.Line), style = MaterialTheme.typography.bodySmall, color = Dim)
+            Spacer(Modifier.height(Gap.Item))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Gap.Item)) {
+                OutlinedButton(onClick = {
+                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("Invite code", c))
+                    Toast.makeText(ctx, "Copied", Toast.LENGTH_SHORT).show()
+                }, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, LineColor)) { Text("Copy") }
+                OutlinedButton(onClick = {
+                    val send = Intent(Intent.ACTION_SEND).setType("text/plain")
+                        .putExtra(Intent.EXTRA_TEXT, "MC Status invite code: $c")
+                    runCatching { ctx.startActivity(Intent.createChooser(send, null)) }
+                }, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, LineColor)) { Text("Share") }
+            }
+        }
+        error?.let {
+            Text(it, Modifier.padding(top = Gap.Item), style = MaterialTheme.typography.bodySmall, color = Accent.warning)
+        }
+        if (i.invites.isNotEmpty()) {
+            Spacer(Modifier.height(Gap.Block))
+            Text("Unused codes", color = Dim)
+            i.invites.forEach { inv ->
+                Row(Modifier.fillMaxWidth().heightIn(min = Gap.Row), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f).padding(end = Gap.Block)) {
+                        Text(inv.code)
+                        Text(listOfNotNull(inv.note, "until " + TimeFmt.dateTime(inv.expires)).joinToString(" · "),
+                            style = MaterialTheme.typography.bodySmall, color = Dim)
+                    }
+                    TextButton(onClick = { act({ Cloud.cancelInvite(ctx, inv.code) }) }, enabled = !busy) { Text("Cancel") }
+                }
+            }
+        }
+        Spacer(Modifier.height(Gap.Block))
+        Text(if (i.phones.isEmpty()) "No phones joined" else "Phones", color = Dim)
+        i.phones.forEach { ph ->
+            Row(Modifier.fillMaxWidth().heightIn(min = Gap.Row), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f).padding(end = Gap.Block)) {
+                    Text(listOfNotNull(ph.note, ph.name).joinToString(" · ").ifBlank { "Phone" })
+                    Text(listOf("Seen " + TimeFmt.dateTime(ph.seen), ph.servers.size.toString() + " server(s)").joinToString(" · "),
+                        style = MaterialTheme.typography.bodySmall, color = Dim)
+                }
+                TextButton(onClick = { removing = ph }, enabled = !busy) { Text("Remove") }
+            }
+        }
+        }
+    }
+    removing?.let { ph ->
+        AlertDialog(
+            onDismissRequest = { removing = null },
+            containerColor = PanelColor, titleContentColor = White, textContentColor = White,
+            title = { Text("Remove this phone?") },
+            text = { Text("It stops syncing at once, and its servers are no longer tracked.") },
+            confirmButton = {
+                Row {
+                    TextButton(onClick = { removing = null }) { Text("Cancel") }
+                    TextButton(onClick = { removing = null; act({ Cloud.removePhone(ctx, ph.id) }) }) { Text("Remove") }
+                }
+            },
+        )
     }
 }

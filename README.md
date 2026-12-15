@@ -87,6 +87,25 @@ to stop the tracker itself, delete the `mc-status-tracker` Worker in the Cloudfl
 - The app still uses its own checks for alerts; the tracker is for playtime history only.
 - Backups now include the tracker address and token, so keep backup files private.
 
+### Sharing your tracker: invite codes and two builds
+
+Each build makes two APKs:
+
+- **MC-Status-App-Dev-vX.Y.apk** (dev build, for the owner): Settings > Playtime tracker takes your own
+  tracker address and token, like before. Once it syncs, an **Invites** panel lets you make one-time codes
+  (each works once, for 7 days), cancel unused ones, and see or remove the phones that joined. Up to 6 servers.
+- **MC-Status-App-vX.Y.apk** (public build): Settings > Playtime tracker only takes an invite code. The app
+  sends it to the shared tracker once; the Worker marks it used and gives that phone its own private key.
+  Up to 2 servers per phone.
+
+Neither APK contains a secret. Codes are random and made by the Worker, and only the owner's token
+(MC_TRACKER_TOKEN, typed into the dev app, never built in) can make them, so taking either APK apart
+doesn't let anyone make codes. Removing a phone stops its key at once and drops its servers.
+The Worker watches at most 16 servers for everyone together.
+
+Invited phones get playtime only. **Game chat** always needs a personal tracker: in the public build,
+add your own tracker address and token in Settings > Game chat.
+
 ## Cloud only in Battery Saver (v1.8)
 Settings > Save battery > **Cloud only in Battery Saver** (on by default) replaces "Slow down in Battery Saver".
 While Battery Saver is on and the Playtime tracker is set up, the phone stops checking servers in the background and

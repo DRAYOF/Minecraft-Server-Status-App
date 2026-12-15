@@ -28,18 +28,26 @@ jobs:
       - run: gradle assembleDebug
         env:
           MC_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-      # Name the APK and the artifact after the app version, e.g. MC-Status-App-v2.2.apk
-      - name: Name APK with version
+      # Name the APKs and artifacts after the app version:
+      #   MC-Status-App-v2.5.apk     = public build (invite code only)
+      #   MC-Status-App-Dev-v2.5.apk = dev build (owner: makes invite codes)
+      - name: Name APKs with version
         run: |
           V=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' app/app.gradle.kts)
           [ -n "$V" ] || { echo "::error::Couldn't read versionName from app/app.gradle.kts"; exit 1; }
           mkdir -p out
-          mv app/build/outputs/apk/debug/*.apk "out/MC-Status-App-v$V.apk"
+          mv app/build/outputs/apk/public/debug/*.apk "out/MC-Status-App-v$V.apk"
+          mv app/build/outputs/apk/dev/debug/*.apk "out/MC-Status-App-Dev-v$V.apk"
           echo "APP_VERSION=$V" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
           name: MC-Status-App-v${{ env.APP_VERSION }}
           path: out/MC-Status-App-v${{ env.APP_VERSION }}.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MC-Status-App-Dev-v${{ env.APP_VERSION }}
+          path: out/MC-Status-App-Dev-v${{ env.APP_VERSION }}.apk
           if-no-files-found: error
       # Remove the decoded signing key from the runner, even if the build failed.
       - name: Remove signing key
