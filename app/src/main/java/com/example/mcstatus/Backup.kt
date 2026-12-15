@@ -9,11 +9,13 @@ import org.json.JSONObject
  */
 object Backup {
     private const val FORMAT = 1
+    private val SECRET_KEYS = setOf("cloud_url", "cloud_token", "chat_url", "chat_token")
 
     fun export(ctx: Context): String {
         val prefs = JSONObject()
         ctx.getSharedPreferences("mc", 0).all.forEach { (k, v) ->
             if (k == "last_nid") return@forEach // per-install bookkeeping, not worth restoring
+            if (k in SECRET_KEYS) return@forEach // tracker access never goes into a backup file
             val t = when (v) {
                 is Boolean -> "b"; is Int -> "i"; is Long -> "l"; is Float -> "f"; is String -> "s"
                 else -> return@forEach
@@ -34,6 +36,7 @@ object Backup {
         val prefs = o.getJSONObject("prefs")
         val e = ctx.getSharedPreferences("mc", 0).edit().clear()
         prefs.keys().forEach { k ->
+            if (k in SECRET_KEYS) return@forEach // old backups may hold a tracker token: never restore it
             val p = prefs.getJSONObject(k)
             when (p.getString("t")) {
                 "b" -> e.putBoolean(k, p.getBoolean("v"))

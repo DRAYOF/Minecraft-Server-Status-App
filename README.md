@@ -59,19 +59,32 @@ deployed by the "Deploy playtime tracker" workflow.
 3. **API token.** Cloudflare > profile icon > My Profile > API Tokens > Create Token > **Edit Cloudflare Workers** >
    Use template. Account Resources: pick your account. Zone Resources: All zones. Continue to summary >
    Create Token. Copy it (it is shown only once).
-4. **Your tracker token.** Make up a long password (16+ characters, letters and numbers). The app uses it to
-   read your data; keep it private.
+4. **Two passwords.** Make up two different long passwords (16+ characters, letters and numbers):
+   the *tracker token* (only the chat mod on your PC uses it) and the *admin password* (only the Access Dashboard
+   app uses it, to make access codes). Keep both private. Neither is ever put into an app.
 5. **GitHub secrets.** In this repo: Settings > Secrets and variables > Actions > New repository secret. Add:
    - `CLOUDFLARE_API_TOKEN`: the API token from step 3
    - `CLOUDFLARE_ACCOUNT_ID`: the account ID from step 2
    - `MC_TRACKER_TOKEN`: your tracker token from step 4
-6. **Deploy.** Actions > **Deploy playtime tracker** > Run workflow. When it turns green, open the run log and
-   find the address ending in `workers.dev` (for example `https://mc-status-tracker.yourname.workers.dev`).
-   Opening it in a browser shows "MC Status tracker is running."
-7. **Connect the app.** App > Settings > Playtime tracker: paste the address and your tracker token, tap
-   **Save & sync**. The tracker now watches every server that has history turned on (up to 6).
+   - `MC_ADMIN_PASSWORD`: your admin password from step 4
+6. **Deploy.** Actions > **Deploy playtime tracker** > Run workflow. When it turns green, opening the
+   `workers.dev` address in a browser shows "Tracker is running."
+7. **Make an access code.** In the Access Dashboard app (private repo), type the tracker address and the admin
+   password, then tap Generate. Codes work once and expire after 7 days if unused.
+8. **Connect the app.** App > Settings > Playtime tracker: type the access code, tap **Connect**. The tracker
+   now watches every server that has history turned on (up to the max set for that phone).
 
-It re-deploys by itself when files in `worker/` change on main. Turning it off in the app stops syncing only;
+## Access codes (v2.4)
+The app holds no password or token. Each phone joins with a one-time access code made in the dashboard; the
+tracker swaps it for that phone's own random key (stored encrypted on the phone with the Android Keystore,
+never in backups). The tracker only stores a SHA-256 of each key.
+- Levels per phone: **Playtime** (playtime only), **+ Read chat** (also reads game chat), **Full** (also sends chat).
+- Per phone in the dashboard: max servers, daily request limit, pause, rename, reset count, revoke.
+- The tracker counts requests per phone per day (sync, chat, other) for the dashboard's stats.
+- Servers tracked by several phones are checked once and their data is shared; each phone only receives the
+  servers it asked for. At most 16 servers in total.
+
+It re-deploys by itself when files in `worker/` change on main. Disconnecting in the app forgets its key;
 to stop the tracker itself, delete the `mc-status-tracker` Worker in the Cloudflare dashboard.
 
 ### Free plan limits (checked December 2026)
@@ -85,7 +98,7 @@ to stop the tracker itself, delete the `mc-status-tracker` Worker in the Cloudfl
   sightings. If a server hides names completely, it can't record playtime (the app shows a note after syncing).
 - Cloudflare blocks connections to servers that sit behind Cloudflare itself, and to port 25.
 - The app still uses its own checks for alerts; the tracker is for playtime history only.
-- Backups now include the tracker address and token, so keep backup files private.
+- Backups never include the access key. Restoring a backup from an older version drops any old tracker token.
 
 ## Cloud only in Battery Saver (v1.8)
 Settings > Save battery > **Cloud only in Battery Saver** (on by default) replaces "Slow down in Battery Saver".

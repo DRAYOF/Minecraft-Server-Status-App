@@ -12,7 +12,7 @@ android {
         targetSdk = 34
         // Raise versionCode for every new version: Android only installs an update over the
         // old app when the number is the same or higher.
-        versionCode = 25
+        versionCode = 27
         versionName = "2.4"
     }
     // Every build must be signed with the SAME key, or Android refuses to install it over the
@@ -40,7 +40,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; buildConfig = true }
 }
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2024.09.00"))

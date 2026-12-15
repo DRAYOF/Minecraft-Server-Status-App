@@ -1,23 +1,38 @@
 // MC Status playtime tracker.
 // A Cloudflare Worker that checks each Minecraft server once a minute (cron), records who plays
 // and for how long in a SQLite Durable Object, and lets the Android app download those sessions.
+// One copy of each server's data is shared by every phone that tracks it (one ping per server per minute).
 //
-// Endpoints (all /api/ calls need the header "Authorization: Bearer <TOKEN>"):
-//   GET  /                  -> plain "running" text, no data
-//   PUT  /api/servers       -> body {"servers":["host:port", ...]}: which servers to watch (max 6)
-//   GET  /api/sessions      -> sessions changed since ?cursor=..., plus every session still open
-//   POST /api/chat          -> from the Minecraft client mod: {"server","player","lines":[{"t","from","text"}]}
-//                              (empty lines = "game still running" heartbeat)
-//                              plus "done":[{"id","ok","note"}] for app messages it handled.
-//                              Answers with "outbox": app messages waiting to be sent in game.
-//   GET  /api/chat          -> chat lines with id > ?after=..., when the game last checked in, recent app messages
-//                              (?fast=1: the Chat screen is open and active, so the mod checks in every second)
-//   POST /api/chat/send     -> from the app: {"text","server"}: a chat line or /command to send as the player
-//   GET  /api/usage         -> Durable Object requests counted today and yesterday (UTC days), for the app's monitor
+// Three kinds of caller (header "Authorization: Bearer ..."):
+//   phone  = a key "dk_..." the app got once for a one-time access code. What it may do is set per phone
+//            in the dashboard: level play (playtime) / read (+ read chat) / full (+ send chat), max servers,
+//            daily request limit, paused. Requests are counted per phone per day.
+//   owner  = the TOKEN secret (MC_TRACKER_TOKEN): the chat mod on the owner's PC (and older app versions).
+//   admin  = the ADMIN secret, typed into the dashboard app. Only manages access; never reads sessions or chat.
+//
+// Endpoints:
+//   GET    /                         -> plain "running" text, no data
+//   POST   /api/redeem               -> no token: {"code","name"} -> {"key", level, maxServers, ...}. The code then stops working.
+//   GET    /api/me                   -> phone: its level, limits and requests used today
+//   PUT    /api/servers              -> phone/owner: {"servers":["host:port", ...]}: this caller's servers
+//   GET    /api/sessions             -> phone/owner: sessions changed since ?cursor=..., plus every session still open
+//                                       (a phone only gets the servers it asked for)
+//   GET    /api/usage                -> phone/owner: requests counted today and yesterday (UTC days)
+//   POST   /api/chat                 -> owner (chat mod): {"server","player","lines":[...],"done":[...]} -> {"outbox"}
+//   GET    /api/chat                 -> phone (read/full) or owner: chat lines with id > ?after=...
+//   POST   /api/chat/send            -> phone (full) or owner: {"text","server"}: a line or /command to send as the player
+//   GET    /api/admin                -> admin: codes, phones (with request stats), server counts
+//   POST   /api/admin/invites        -> admin: {"note","level","maxServers","dailyLimit"} -> a new one-time code (7 days)
+//   DELETE /api/admin/invites/CODE   -> admin: cancel an unused code
+//   POST   /api/admin/devices/ID     -> admin (PATCH also works): {"name","level","maxServers","dailyLimit","paused","resetCount"}
+//   DELETE /api/admin/devices/ID     -> admin: revoke a phone (its key stops working, its servers are dropped)
 import { connect } from "cloudflare:sockets";
 import { DurableObject } from "cloudflare:workers";
 
-const MAX_SERVERS = 6;              // free plan allows 6 connections open at once per run
+const MAX_SERVERS = 6;              // servers the owner token can ask for; default max for a "full" code
+const DEVICE_SERVERS = 2;           // default max servers for other codes (changeable per phone in the dashboard)
+const TOTAL_SERVERS = 16;           // servers watched for everyone together
+const PING_BATCH = 6;               // free plan: 6 connections open at once per run, so ping in groups of 6
 const PING_TIMEOUT_MS = 6000;
 const OFFLINE_GAP_MS = 5 * 60_000;  // no good check this long (e.g. tracker paused): everyone counts as gone
 const OFFLINE_AFTER_FAILS = 2;      // pings failed this many times in a row: server is off, everyone left
@@ -35,6 +50,24 @@ const DAILY_LIMIT = 100_000;        // free plan: Durable Object (and Worker) re
 const USAGE_FLUSH = 25;             // save the request count every 25 requests (or each minute) to save row writes             // refresh "last seen" times at most this often (saves row writes)
 const CHAT_MAX_BATCH = 50;          // lines per POST from the mod
 const CHAT_MAX_TEXT = 1024;         // characters per line
+const INVITE_DAYS = 7;              // an unused invite code stops working after this many days
+const INVITE_MAX_OPEN = 20;         // unused codes at once
+const DEVICE_MAX = 20;              // invited phones at once
+const DEVICE_TOUCH_MS = 10 * 60_000; // refresh a phone's "last seen" at most this often (saves row writes)
+const OWNER = "owner";              // device id used for the owner's own server list
+// Letters and digits that can't be mixed up when read out (no 0/O, 1/I/L).
+const CODE_ABC = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+// What an access code allows: play = playtime only, read = playtime + read game chat, full = also send chat.
+const LEVELS = ["play", "read", "full"];
+const CHAT_NOT_ALLOWED = "This access code is for playtime only. Ask the owner for chat access.";
+
+const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
+
+/** Whole number in [lo, hi], or the fallback if it isn't a number. */
+export function clampInt(v, lo, hi, fallback) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : fallback;
+}
 
 // ---------- address helpers (same rules as the app's parseAddress) ----------
 
@@ -148,6 +181,39 @@ async function ping(address) {
   }
 }
 
+// ---------- invite codes and device keys ----------
+
+/** Random one-time code like "K7QP-2MXD-9HTA" (12 characters from 31, about 59 bits). */
+export function newCode() {
+  // Rejection sampling: only bytes below 248 (= 8 x 31) are used, so every letter is equally likely.
+  let c = "";
+  while (c.length < 12)
+    for (const x of crypto.getRandomValues(new Uint8Array(16)))
+      if (x < 248 && c.length < 12) c += CODE_ABC[x % CODE_ABC.length];
+  return `${c.slice(0, 4)}-${c.slice(4, 8)}-${c.slice(8)}`;
+}
+
+/** Codes are typed by hand: ignore case, spaces and dashes. */
+export function cleanCode(raw) {
+  return String(raw || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 32);
+}
+
+function b64url(bytes) {
+  let s = "";
+  for (const x of bytes) s += String.fromCharCode(x);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/** Per-phone access key. Only its SHA-256 is stored, so a copy of the database can't be used to sign in. */
+export function newDeviceKey() {
+  return "dk_" + b64url(crypto.getRandomValues(new Uint8Array(32)));
+}
+
+export async function sha256(text) {
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(d)].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+
 // ---------- storage ----------
 
 export class Tracker extends DurableObject {
@@ -182,6 +248,230 @@ export class Tracker extends DurableObject {
     const gcols = this.sql.exec("PRAGMA table_info(chat_game)").toArray().map((c) => c.name);
     if (!gcols.includes("app_seen")) this.sql.exec("ALTER TABLE chat_game ADD COLUMN app_seen INTEGER");
     if (!gcols.includes("app_every")) this.sql.exec("ALTER TABLE chat_game ADD COLUMN app_every INTEGER");
+    // v4: shared tracker. One-time access codes, phones that used one (key hash only), what each phone may do,
+    // which servers each phone asked for, and how many requests each phone made per day.
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS invites (
+        code TEXT PRIMARY KEY, note TEXT, level TEXT NOT NULL DEFAULT 'play', max_servers INTEGER NOT NULL DEFAULT 2,
+        daily_limit INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL, expires INTEGER NOT NULL, used INTEGER, device TEXT);
+      CREATE TABLE IF NOT EXISTS devices (
+        id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, name TEXT, level TEXT NOT NULL DEFAULT 'play',
+        max_servers INTEGER NOT NULL DEFAULT 2, daily_limit INTEGER NOT NULL DEFAULT 0, paused INTEGER NOT NULL DEFAULT 0,
+        created INTEGER NOT NULL, seen INTEGER, app TEXT);
+      CREATE TABLE IF NOT EXISTS device_servers (device TEXT NOT NULL, address TEXT NOT NULL, PRIMARY KEY (device, address));
+      CREATE TABLE IF NOT EXISTS device_usage (
+        device TEXT NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (device, day, kind));
+    `);
+    // First start with v4: the servers watched so far are the owner's.
+    if (!this.sql.exec("SELECT COUNT(*) AS n FROM device_servers").one().n)
+      this.sql.exec("INSERT OR IGNORE INTO device_servers(device, address) SELECT ?, address FROM servers", OWNER);
+    this.devPending = new Map(); // "device|day|kind" -> requests not yet saved
+    this.devFlushed = 0;
+  }
+
+  // ---------- per-phone request counts (kept in memory, saved now and then to save row writes) ----------
+
+  countDevice(id, kind, now) {
+    const k = `${id}|${dayOf(now)}|${kind}`;
+    this.devPending.set(k, (this.devPending.get(k) || 0) + 1);
+    let total = 0;
+    for (const v of this.devPending.values()) total += v;
+    if (total >= USAGE_FLUSH || now - this.devFlushed >= 60_000) this.flushDevices(now);
+  }
+
+  flushDevices(now) {
+    for (const [k, n] of this.devPending) {
+      const [device, day, kind] = k.split("|");
+      this.sql.exec("INSERT INTO device_usage(device, day, kind, n) VALUES(?,?,?,?) " +
+        "ON CONFLICT(device, day, kind) DO UPDATE SET n = n + excluded.n", device, day, kind, n);
+    }
+    this.devPending.clear();
+    this.devFlushed = now;
+    this.sql.exec("DELETE FROM device_usage WHERE day < ?", dayOf(now - 30 * 86_400_000));
+  }
+
+  /** Requests per day for one phone, saved plus not yet saved: {day: {kind: n}}. */
+  deviceDays(id) {
+    const out = {};
+    const add = (day, kind, n) => { (out[day] ||= {})[kind] = ((out[day] || {})[kind] || 0) + n; };
+    for (const r of this.sql.exec("SELECT day, kind, n FROM device_usage WHERE device=?", id).toArray()) add(r.day, r.kind, r.n);
+    for (const [k, n] of this.devPending) {
+      const [device, day, kind] = k.split("|");
+      if (device === id) add(day, kind, n);
+    }
+    return out;
+  }
+
+  deviceToday(id, now) {
+    const d = this.deviceDays(id)[dayOf(now)] || {};
+    return Object.values(d).reduce((a, b) => a + b, 0);
+  }
+
+  // ---------- phones that used an access code ----------
+
+  /** The phone with this key hash, or null. Updates its "last seen" and app version now and then. */
+  device(hash, now, app) {
+    const d = this.sql.exec("SELECT * FROM devices WHERE key_hash=?", hash).toArray()[0] || null;
+    if (d && (now - (d.seen || 0) >= DEVICE_TOUCH_MS || (app && app !== d.app)))
+      this.sql.exec("UPDATE devices SET seen=?, app=COALESCE(?, app) WHERE id=?", now, app || null, d.id);
+    return d;
+  }
+
+  /** What this phone may do, for the app's Settings. */
+  static me(d, used) {
+    return {
+      name: d.name, level: d.level, maxServers: d.max_servers, dailyLimit: d.daily_limit,
+      usedToday: used, paused: !!d.paused, chat: d.level !== "play", send: d.level === "full",
+    };
+  }
+
+  /**
+   * One call per request from a phone, so checking its key costs no extra request.
+   * op: me, servers (args = address list), sessions (args = cursor), usage, chatGet (args = {after, fast, every}),
+   * chatSend (args = body).
+   */
+  asDevice(hash, op, args, now, app) {
+    this.bump(now);
+    const d = this.device(hash, now, app);
+    if (!d) return { error: "This phone's access was removed. Ask the owner for a new access code.", status: 401, gone: true };
+    const kind = op.startsWith("chat") ? "chat" : op === "sessions" ? "sync" : "other";
+    this.countDevice(d.id, kind, now);
+    const used = this.deviceToday(d.id, now);
+    if (op === "me") return Tracker.me(d, used);
+    if (d.paused) return { error: "The owner paused this phone's access.", status: 403 };
+    if (d.daily_limit > 0 && used > d.daily_limit)
+      return { error: "This phone reached its daily request limit. It resets at midnight UTC.", status: 429 };
+    if (op === "servers") {
+      if (args.length > d.max_servers)
+        return { error: `This phone can track at most ${d.max_servers} server(s). Turn off history for some.`, status: 400 };
+      return this.setServers(args, d.id, true);
+    }
+    if (op === "sessions") return this.sessions(args, this.serversOf(d.id), true);
+    if (op === "usage") return this.usage(now, true);
+    if (op === "chatGet") {
+      if (d.level === "play") return { error: CHAT_NOT_ALLOWED, status: 403 };
+      return this.chatGet(args.after, now, args.fast, args.every, true);
+    }
+    if (op === "chatSend") {
+      if (d.level !== "full") return { error: "This access code can read chat but not send.", status: 403 };
+      const r = this.chatSend(args, now, true);
+      return r.error ? { ...r, status: 400 } : r;
+    }
+    return { error: "Not found", status: 404 };
+  }
+
+  serversOf(id) {
+    return new Set(this.sql.exec("SELECT address FROM device_servers WHERE device=?", id).toArray().map((r) => r.address));
+  }
+
+  /** Swaps a one-time code for a new phone key. The code can't be used again. */
+  redeem(code, keyHash, name, now, app) {
+    this.bump(now);
+    const c = cleanCode(code);
+    const inv = c ? this.sql.exec("SELECT * FROM invites WHERE replace(code,'-','')=?", c).toArray()[0] : null;
+    if (!inv) return { error: "That code doesn't work. Check it, or ask the owner for a new one.", status: 403 };
+    if (inv.used) return { error: "That code was already used. Each code works once. Ask the owner for a new one.", status: 403 };
+    if (inv.expires < now) return { error: "That code has expired. Ask the owner for a new one.", status: 403 };
+    if (this.sql.exec("SELECT COUNT(*) AS n FROM devices").one().n >= DEVICE_MAX)
+      return { error: "The tracker is full. Ask the owner to remove an old phone.", status: 403 };
+    const id = "d" + b64url(crypto.getRandomValues(new Uint8Array(6)));
+    this.sql.exec("INSERT INTO devices(id, key_hash, name, level, max_servers, daily_limit, created, seen, app) VALUES(?,?,?,?,?,?,?,?,?)",
+      id, keyHash, inv.note || String(name || "").slice(0, 40) || "Phone", inv.level, inv.max_servers, inv.daily_limit, now, now, app || null);
+    this.sql.exec("UPDATE invites SET used=?, device=? WHERE code=?", now, id, inv.code);
+    const d = this.sql.exec("SELECT * FROM devices WHERE id=?", id).one();
+    return { ok: true, ...Tracker.me(d, 0) };
+  }
+
+  // ---------- owner's dashboard (ADMIN secret) ----------
+
+  adminList(now) {
+    this.bump(now);
+    this.sql.exec("DELETE FROM invites WHERE used IS NULL AND expires < ?", now - 30 * 86_400_000);
+    const servers = this.sql.exec("SELECT device, address FROM device_servers ORDER BY address").toArray();
+    const days = [...Array(7)].map((_, i) => dayOf(now - (6 - i) * 86_400_000));
+    const sum = (o) => Object.values(o || {}).reduce((a, b) => a + b, 0);
+    return {
+      now,
+      usage: this.usage(now, true),
+      maxServers: TOTAL_SERVERS,
+      watched: [...new Set(servers.map((s) => s.address))].length,
+      ownerServers: servers.filter((s) => s.device === OWNER).map((s) => s.address),
+      invites: this.sql.exec(
+        "SELECT code, note, level, max_servers AS maxServers, daily_limit AS dailyLimit, created, expires FROM invites " +
+        "WHERE used IS NULL AND expires >= ? ORDER BY created DESC", now).toArray(),
+      devices: this.sql.exec("SELECT * FROM devices ORDER BY created").toArray().map((d) => {
+        const per = this.deviceDays(d.id);
+        const daily = days.map((day) => sum(per[day]));
+        const today = per[days[6]] || {};
+        return {
+          id: d.id, name: d.name, level: d.level, maxServers: d.max_servers, dailyLimit: d.daily_limit,
+          paused: !!d.paused, created: d.created, seen: d.seen, app: d.app,
+          servers: servers.filter((s) => s.device === d.id).map((s) => s.address),
+          today: sum(today), chatToday: today.chat || 0, syncToday: today.sync || 0,
+          week: daily.reduce((a, b) => a + b, 0), days: daily,
+        };
+      }),
+    };
+  }
+
+  createInvite(body, now) {
+    this.bump(now);
+    const open = this.sql.exec("SELECT COUNT(*) AS n FROM invites WHERE used IS NULL AND expires >= ?", now).one().n;
+    if (open >= INVITE_MAX_OPEN) return { error: `At most ${INVITE_MAX_OPEN} unused codes. Cancel some first.`, status: 400 };
+    const level = LEVELS.includes(body.level) ? body.level : "play";
+    const max = clampInt(body.maxServers, 0, TOTAL_SERVERS, level === "full" ? MAX_SERVERS : DEVICE_SERVERS);
+    const limit = clampInt(body.dailyLimit, 0, DAILY_LIMIT, 0);
+    const note = String(body.note || "").trim().slice(0, 40) || null;
+    for (let i = 0; i < 5; i++) {
+      const code = newCode();
+      if (this.sql.exec("SELECT 1 FROM invites WHERE code=?", code).toArray().length) continue;
+      const expires = now + INVITE_DAYS * 86_400_000;
+      this.sql.exec("INSERT INTO invites(code, note, level, max_servers, daily_limit, created, expires) VALUES(?,?,?,?,?,?,?)",
+        code, note, level, max, limit, now, expires);
+      return { code, note, level, maxServers: max, dailyLimit: limit, expires };
+    }
+    return { error: "Try again.", status: 500 };
+  }
+
+  cancelInvite(code, now) {
+    this.bump(now);
+    this.sql.exec("DELETE FROM invites WHERE replace(code,'-','')=? AND used IS NULL", cleanCode(code));
+    return { ok: true };
+  }
+
+  /** Changes one phone: {name, level, maxServers, dailyLimit, paused, resetCount}. Lowering max drops extra servers. */
+  editDevice(id, body, now) {
+    this.bump(now);
+    const d = this.sql.exec("SELECT * FROM devices WHERE id=?", id).toArray()[0];
+    if (!d) return { error: "That phone is gone.", status: 404 };
+    const name = body.name !== undefined ? String(body.name || "").trim().slice(0, 40) || d.name : d.name;
+    const level = LEVELS.includes(body.level) ? body.level : d.level;
+    const max = clampInt(body.maxServers, 0, TOTAL_SERVERS, d.max_servers);
+    const limit = clampInt(body.dailyLimit, 0, DAILY_LIMIT, d.daily_limit);
+    const paused = body.paused !== undefined ? (body.paused ? 1 : 0) : d.paused;
+    this.sql.exec("UPDATE devices SET name=?, level=?, max_servers=?, daily_limit=?, paused=? WHERE id=?",
+      name, level, max, limit, paused, id);
+    const mine = [...this.serversOf(id)].sort();
+    if (mine.length > max) {
+      for (const a of mine.slice(max)) this.sql.exec("DELETE FROM device_servers WHERE device=? AND address=?", id, a);
+      this.applyServers();
+    }
+    if (body.resetCount) {
+      const day = dayOf(now);
+      this.sql.exec("DELETE FROM device_usage WHERE device=? AND day=?", id, day);
+      for (const k of [...this.devPending.keys()]) if (k.startsWith(`${id}|${day}|`)) this.devPending.delete(k);
+    }
+    return { ok: true };
+  }
+
+  removeDevice(id, now) {
+    this.bump(now);
+    this.sql.exec("DELETE FROM devices WHERE id=?", id);
+    this.sql.exec("DELETE FROM device_servers WHERE device=?", id);
+    this.sql.exec("DELETE FROM device_usage WHERE device=?", id);
+    for (const k of [...this.devPending.keys()]) if (k.startsWith(`${id}|`)) this.devPending.delete(k);
+    this.applyServers();
+    return { ok: true };
   }
 
   // ---------- game chat ----------
@@ -193,6 +483,7 @@ export class Tracker extends DurableObject {
     if (this.usageDay && this.usageDay !== day) this.flushUsage(now);
     this.usageDay = day;
     this.usagePending++;
+    if (this.devPending && this.devPending.size && now - this.devFlushed >= 60_000) this.flushDevices(now);
     if (this.usagePending >= USAGE_FLUSH || now - this.usageFlushed >= 60_000) this.flushUsage(now);
   }
 
@@ -205,8 +496,8 @@ export class Tracker extends DurableObject {
     this.usageFlushed = now;
   }
 
-  usage(now) {
-    this.bump(now);
+  usage(now, counted = false) {
+    if (!counted) this.bump(now);
     const today = new Date(now).toISOString().slice(0, 10);
     const yest = new Date(now - 86_400_000).toISOString().slice(0, 10);
     const get = (d) => (this.sql.exec("SELECT requests FROM usage WHERE day=?", d).toArray()[0] || { requests: 0 }).requests
@@ -256,8 +547,8 @@ export class Tracker extends DurableObject {
   }
 
   /** A chat line or /command from the app, to be sent in game by the mod. */
-  chatSend(body, now) {
-    this.bump(now);
+  chatSend(body, now, counted = false) {
+    if (!counted) this.bump(now);
     // Drop control characters and the section sign: Minecraft kicks players who send them.
     const text = String((body && body.text) || "").replace(/\u00a7./g, "").replace(/[\u0000-\u001f\u007f\u00a7]/g, "").trim();
     const server = String((body && body.server) || "").trim().toLowerCase().slice(0, 255);
@@ -273,8 +564,8 @@ export class Tracker extends DurableObject {
     return { ok: true, id: top };
   }
 
-  chatGet(after, now, fast, every) {
-    this.bump(now);
+  chatGet(after, now, fast, every, counted = false) {
+    if (!counted) this.bump(now);
     const a = Number(after) || 0;
     const lines = this.sql.exec(
       "SELECT id, t, server, sender, text FROM chat WHERE id > ? ORDER BY id DESC LIMIT ?", a, CHAT_KEEP)
@@ -302,9 +593,31 @@ export class Tracker extends DurableObject {
     return this.sql.exec("SELECT address FROM servers ORDER BY address").toArray().map((r) => r.address);
   }
 
-  setServers(addresses) {
-    this.bump();
-    const want = new Set(addresses);
+  /**
+   * Saves one phone's server list (the owner's phone uses OWNER), then watches every server any phone
+   * asked for. At most MAX_SERVERS in total, shared by everyone.
+   */
+  setServers(addresses, device = OWNER, counted = false) {
+    if (!counted) this.bump();
+    const others = this.sql.exec("SELECT DISTINCT address FROM device_servers WHERE device<>?", device).toArray()
+      .map((r) => r.address);
+    const total = new Set([...others, ...addresses]);
+    if (total.size > TOTAL_SERVERS) {
+      const free = Math.max(0, TOTAL_SERVERS - new Set(others).size);
+      return {
+        error: `The tracker is full: it watches at most ${TOTAL_SERVERS} servers for everyone, ` +
+          `and ${free} slot(s) are free for you. Turn off history for some servers.`,
+        status: 400,
+      };
+    }
+    this.sql.exec("DELETE FROM device_servers WHERE device=?", device);
+    for (const a of addresses) this.sql.exec("INSERT OR IGNORE INTO device_servers(device, address) VALUES(?,?)", device, a);
+    return { servers: this.applyServers() };
+  }
+
+  /** Watches exactly the servers some phone asked for; closes the sessions of servers nobody wants any more. */
+  applyServers() {
+    const want = new Set(this.sql.exec("SELECT DISTINCT address FROM device_servers").toArray().map((r) => r.address));
     const seq = this.nextSeq();
     for (const a of this.listAll()) {
       if (want.has(a)) continue;
@@ -385,8 +698,8 @@ export class Tracker extends DurableObject {
   }
 
   /** Sessions changed after the cursor ("seq.id"), plus all open ones with their current end time. */
-  sessions(cursor) {
-    this.bump();
+  sessions(cursor, only = null, counted = false) {
+    if (!counted) this.bump();
     const [cs, ci] = String(cursor || "0.0").split(".").map((x) => Number(x) || 0);
     const servers = new Map(this.sql.exec("SELECT * FROM servers").toArray().map((s) => [s.address, s]));
     const rows = this.sql.exec(
@@ -394,13 +707,14 @@ export class Tracker extends DurableObject {
     ).toArray();
     const open = this.sql.exec("SELECT * FROM sessions WHERE open=1").toArray();
     const out = new Map();
-    for (const r of [...rows, ...open]) out.set(r.id, r);
+    // A phone only gets the servers it asked for. Everyone shares one copy of each server's data.
+    for (const r of [...rows, ...open]) if (!only || only.has(r.address)) out.set(r.id, r);
     const last = rows[rows.length - 1];
     return {
       now: Date.now(),
       cursor: last ? `${last.seq}.${last.id}` : `${cs}.${ci}`,
       more: rows.length === PAGE,
-      servers: [...servers.values()].map((s) => ({
+      servers: [...servers.values()].filter((s) => !only || only.has(s.address)).map((s) => ({
         address: s.address, lastCheck: s.last_try, lastOk: s.last_ok, online: s.online, max: s.max,
         namesHidden: !!s.names_hidden, error: s.error,
       })),
@@ -417,60 +731,119 @@ export class Tracker extends DurableObject {
 const stub = (env) => env.TRACKER.get(env.TRACKER.idFromName("main"));
 
 const json = (o, status = 200) =>
-  new Response(JSON.stringify(o), { status, headers: { "content-type": "application/json" } });
+  new Response(JSON.stringify(o), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 
-async function authorized(req, env) {
-  const got = (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+function bearer(req) {
+  return (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
+}
+
+/** Constant-time compare with a secret. False if the secret isn't set or is too short. */
+function same(got, secret) {
+  if (!secret || secret.length < 16 || !got) return false;
   const enc = new TextEncoder();
-  const a = enc.encode(got), b = enc.encode(env.TOKEN);
+  const a = enc.encode(got), b = enc.encode(secret);
   return a.byteLength === b.byteLength && crypto.subtle.timingSafeEqual(a, b);
 }
+
+/** Answer from a Durable Object call: {error, status} becomes an error response. */
+const reply = (r) => (r && r.error ? json({ error: r.error, gone: !!r.gone }, r.status || 400) : json(r));
+
+/** App version the phone reports (shown in the dashboard). Short and plain only. */
+const appVersion = (req) => (req.headers.get("x-app-version") || "").replace(/[^0-9A-Za-z.\- ]/g, "").slice(0, 20) || null;
 
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
-    if (url.pathname === "/") return new Response("MC Status tracker is running.\n");
-    if (!url.pathname.startsWith("/api/")) return new Response("Not found\n", { status: 404 });
-    if (!env.TOKEN || env.TOKEN.length < 16) return json({ error: "TOKEN secret is not set (use 16+ characters)." }, 503);
-    if (!(await authorized(req, env))) return json({ error: "Wrong token." }, 401);
+    const path = url.pathname;
+    if (path === "/") return new Response("Tracker is running.\n");
+    if (!path.startsWith("/api/")) return new Response("Not found\n", { status: 404 });
+    const now = Date.now();
 
-    if (url.pathname === "/api/servers" && req.method === "PUT") {
+    // Swap a one-time access code for this phone's own key. No token needed (that's the point).
+    if (path === "/api/redeem" && req.method === "POST") {
+      const body = await req.json().catch(() => null);
+      if (!body || !cleanCode(body.code)) return json({ error: "Type the access code." }, 400);
+      const key = newDeviceKey();
+      const r = await stub(env).redeem(body.code, await sha256(key), body.name, now, appVersion(req));
+      return r.error ? reply(r) : json({ ...r, key });
+    }
+
+    const got = bearer(req);
+
+    // Owner's dashboard app: only the ADMIN secret. It can't read sessions or chat, only manage access.
+    if (path === "/api/admin" || path.startsWith("/api/admin/")) {
+      if (!env.ADMIN || env.ADMIN.length < 16) return json({ error: "ADMIN secret is not set (use 16+ characters)." }, 503);
+      if (!same(got, env.ADMIN)) return json({ error: "Wrong admin password." }, 401);
+      const body = req.method === "POST" || req.method === "PATCH" ? (await req.json().catch(() => null)) || {} : {};
+      const edit = req.method === "PATCH" || req.method === "POST"; // POST too: Android's HttpURLConnection can't send PATCH
+      if (path === "/api/admin" && req.method === "GET") return reply(await stub(env).adminList(now));
+      if (path === "/api/admin/invites" && req.method === "POST") return reply(await stub(env).createInvite(body, now));
+      const m = path.match(/^\/api\/admin\/(invites|devices)\/([A-Za-z0-9_-]{1,40})$/);
+      if (m && m[1] === "invites" && req.method === "DELETE") return reply(await stub(env).cancelInvite(m[2], now));
+      if (m && m[1] === "devices" && edit) return reply(await stub(env).editDevice(m[2], body, now));
+      if (m && m[1] === "devices" && req.method === "DELETE") return reply(await stub(env).removeDevice(m[2], now));
+      return json({ error: "Not found" }, 404);
+    }
+
+    let addrs = null;
+    if (path === "/api/servers" && req.method === "PUT") {
       const body = await req.json().catch(() => null);
       const list = Array.isArray(body && body.servers) ? body.servers : null;
       if (!list) return json({ error: "Send {\"servers\": [\"host:port\", ...]}" }, 400);
-      const addrs = [...new Set(list.map(normalizeAddress).filter(Boolean))];
-      if (addrs.length > MAX_SERVERS) return json({ error: `At most ${MAX_SERVERS} servers.` }, 400);
-      return json({ servers: await stub(env).setServers(addrs) });
+      addrs = [...new Set(list.map(normalizeAddress).filter(Boolean))];
+      if (addrs.length > TOTAL_SERVERS) return json({ error: `At most ${TOTAL_SERVERS} servers.` }, 400);
     }
-    if (url.pathname === "/api/sessions" && req.method === "GET")
+
+    // A phone with an access key: checked and answered in one Durable Object call.
+    if (got.startsWith("dk_") && got.length < 100) {
+      const hash = await sha256(got);
+      const ask = async (op, args) => reply(await stub(env).asDevice(hash, op, args, now, appVersion(req)));
+      if (path === "/api/me" && req.method === "GET") return ask("me", null);
+      if (addrs) return ask("servers", addrs);
+      if (path === "/api/sessions" && req.method === "GET") return ask("sessions", url.searchParams.get("cursor"));
+      if (path === "/api/usage" && req.method === "GET") return ask("usage", null);
+      if (path === "/api/chat" && req.method === "GET")
+        return ask("chatGet", { after: url.searchParams.get("after"), fast: url.searchParams.get("fast") === "1", every: url.searchParams.get("every") });
+      if (path === "/api/chat/send" && req.method === "POST") return ask("chatSend", (await req.json().catch(() => null)) || {});
+      return json({ error: "Not allowed with an access code." }, 403);
+    }
+
+    // Owner token (MC_TRACKER_TOKEN): the chat mod on the owner's PC, and older app versions.
+    if (!same(got, env.TOKEN)) return json({ error: "Wrong token." }, 401);
+    if (addrs) {
+      if (addrs.length > MAX_SERVERS) return json({ error: `At most ${MAX_SERVERS} servers.` }, 400);
+      return reply(await stub(env).setServers(addrs));
+    }
+    if (path === "/api/sessions" && req.method === "GET")
       return json(await stub(env).sessions(url.searchParams.get("cursor")));
-    if (url.pathname === "/api/chat" && req.method === "POST") {
+    if (path === "/api/chat" && req.method === "POST") {
       const body = await req.json().catch(() => null);
       if (!body) return json({ error: "Send JSON." }, 400);
-      return json(await stub(env).chatPost(body, Date.now()));
+      return json(await stub(env).chatPost(body, now));
     }
-    if (url.pathname === "/api/usage" && req.method === "GET")
-      return json(await stub(env).usage(Date.now()));
-    if (url.pathname === "/api/chat/send" && req.method === "POST") {
+    if (path === "/api/usage" && req.method === "GET") return json(await stub(env).usage(now));
+    if (path === "/api/chat/send" && req.method === "POST") {
       const body = await req.json().catch(() => null);
-      const r = await stub(env).chatSend(body, Date.now());
+      const r = await stub(env).chatSend(body, now);
       return json(r, r.error ? 400 : 200);
     }
-    if (url.pathname === "/api/chat" && req.method === "GET")
-      return json(await stub(env).chatGet(url.searchParams.get("after"), Date.now(),
+    if (path === "/api/chat" && req.method === "GET")
+      return json(await stub(env).chatGet(url.searchParams.get("after"), now,
         url.searchParams.get("fast") === "1", url.searchParams.get("every")));
     return json({ error: "Not found" }, 404);
   },
-
   async scheduled(event, env) {
     const s = stub(env);
     const list = await s.list();
     if (!list.length) return;
-    const results = await Promise.all(list.map((address) =>
-      ping(address).then(
-        (r) => ({ address, ok: true, ...r }),
-        (e) => ({ address, ok: false, error: String((e && e.message) || e) }),
-      )));
+    // Groups of PING_BATCH so a queued connection's timeout doesn't start before it can open.
+    const results = [];
+    for (let i = 0; i < list.length; i += PING_BATCH)
+      results.push(...await Promise.all(list.slice(i, i + PING_BATCH).map((address) =>
+        ping(address).then(
+          (r) => ({ address, ok: true, ...r }),
+          (e) => ({ address, ok: false, error: String((e && e.message) || e) }),
+        ))));
     await s.record(results, event.scheduledTime || Date.now());
   },
 };

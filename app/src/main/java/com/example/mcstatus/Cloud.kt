@@ -8,19 +8,34 @@ import java.net.URL
 import java.net.URLEncoder
 
 /**
- * Optional always-on playtime tracker: a Cloudflare Worker (see /worker in the repo) checks the
- * servers once a minute even when the phone is off or the app was force-stopped. This downloads
- * its sessions; [Sessions.history] combines them with the phone's own, counting overlapping time once.
+ * Optional always-on playtime tracker: a Cloudflare Worker checks the servers once a minute even
+ * when the phone is off or the app was force-stopped. This downloads its sessions; [Sessions.history]
+ * combines them with the phone's own, counting overlapping time once.
  *
- * URL and token live in the "mc" prefs (so they are in backups). Sync status lives in "cloud" prefs,
- * so writing it doesn't wake the background watcher (which listens to "mc").
+ * Joining needs a one-time access code from the tracker's owner. The app swaps it for this phone's
+ * own access key ("dk_..."), kept encrypted in [Vault]. The app itself holds no password or token:
+ * the tracker address below is public and useless without a key.
+ * Sync status and what this phone may do live in "cloud" prefs (not in backups, and writing them
+ * doesn't wake the background watcher, which listens to "mc").
  */
 /** Requests the tracker counted today (UTC day) against the free daily limit. */
 data class CloudUsage(val today: Int, val yesterday: Int, val limit: Int, val resetsAt: Long)
 
+/** What the owner allows this phone: playtime only, + read game chat, or full (+ send chat). */
+data class Access(
+    val name: String, val level: String, val maxServers: Int, val dailyLimit: Int, val usedToday: Int, val paused: Boolean,
+) {
+    val chat get() = level == "read" || level == "full"
+    val send get() = level == "full"
+    val label get() = when (level) { "full" -> "Full"; "read" -> "+ Read chat"; else -> "Playtime only" }
+}
+
 object Cloud {
-    const val MAX_SERVERS = 6
+    /** The tracker built into the app. Not a secret: every call needs this phone's own access key. */
+    const val URL = "https://mc-status-tracker.draydenler.workers.dev"
+    private const val KEY = "access_key"
     @Volatile private var lastTry = 0L
+    @Volatile private var lastMe = 0L
 
     /** Same key the Worker uses for a server: lower-case host and port, e.g. "play.example.com:25565". */
     fun key(address: String): String {
@@ -28,20 +43,71 @@ object Cloud {
         return "${h.lowercase()}:$p"
     }
 
-    fun url(ctx: Context): String = ctx.getSharedPreferences("mc", 0).getString("cloud_url", "") ?: ""
-    fun token(ctx: Context): String = ctx.getSharedPreferences("mc", 0).getString("cloud_token", "") ?: ""
-    fun enabled(ctx: Context) = url(ctx).isNotBlank() && token(ctx).isNotBlank()
+    private fun cloud(ctx: Context) = ctx.getSharedPreferences("cloud", 0)
 
-    private fun key(ctx: Context) = url(ctx) + "|" + token(ctx).hashCode()
-    /** Set up AND has synced at least once with this address and token. Cloudflare-only options show only then. */
-    fun synced(ctx: Context) =
-        enabled(ctx) && ctx.getSharedPreferences("cloud", 0).getString("ok_key", null) == key(ctx)
+    fun url(ctx: Context): String = URL
+    fun token(ctx: Context): String = Vault.get(ctx, KEY)
+    fun enabled(ctx: Context) = token(ctx).startsWith("dk_")
 
-    fun save(ctx: Context, url: String, token: String) {
-        var u = url.trim().trimEnd('/')
-        if (u.isNotEmpty() && !u.startsWith("http://") && !u.startsWith("https://")) u = "https://$u"
-        ctx.getSharedPreferences("mc", 0).edit()
-            .putString("cloud_url", u).putString("cloud_token", token.trim()).apply()
+    /** Joined AND has synced at least once. Cloudflare-only options show only then. */
+    fun synced(ctx: Context) = enabled(ctx) && cloud(ctx).getBoolean("ok", false)
+
+    /** Servers the owner lets this phone have the tracker watch. */
+    fun maxServers(ctx: Context) = cloud(ctx).getInt("max", 2)
+
+    fun access(ctx: Context): Access? {
+        val c = cloud(ctx)
+        if (!enabled(ctx) || !c.contains("level")) return null
+        return Access(c.getString("name", "") ?: "", c.getString("level", "play") ?: "play", c.getInt("max", 2),
+            c.getInt("limit", 0), c.getInt("used", 0), c.getBoolean("paused", false))
+    }
+    /** Chat button and Game chat settings: only for codes that include chat. */
+    fun chatAllowed(ctx: Context) = synced(ctx) && access(ctx)?.chat == true
+    fun sendAllowed(ctx: Context) = synced(ctx) && access(ctx)?.send == true
+
+    private fun saveAccess(ctx: Context, r: JSONObject) {
+        cloud(ctx).edit().putString("name", r.optString("name")).putString("level", r.optString("level", "play"))
+            .putInt("max", r.optInt("maxServers", 2)).putInt("limit", r.optInt("dailyLimit", 0))
+            .putInt("used", r.optInt("usedToday", 0)).putBoolean("paused", r.optBoolean("paused")).apply()
+        lastMe = System.currentTimeMillis()
+    }
+
+    /**
+     * One-time cleanup: older versions kept a tracker address and token in the "mc" prefs (and so in
+     * backup files). Those are removed; this version only uses an access code.
+     */
+    fun scrubOld(ctx: Context) {
+        val mc = ctx.getSharedPreferences("mc", 0)
+        if (mc.contains("cloud_url") || mc.contains("cloud_token") || mc.contains("chat_url") || mc.contains("chat_token"))
+            mc.edit().remove("cloud_url").remove("cloud_token").remove("chat_url").remove("chat_token").apply()
+    }
+
+    /** Swaps a one-time access code for this phone's own key, then syncs. Throws with a plain-English message. */
+    fun redeem(ctx: Context, code: String) {
+        val clean = code.uppercase().filter { it in 'A'..'Z' || it in '0'..'9' }
+        require(clean.length >= 8) { "Type the access code." }
+        val name = listOf(android.os.Build.MANUFACTURER, android.os.Build.MODEL).filter { it.isNotBlank() }
+            .distinct().joinToString(" ").take(40)
+        val r = JSONObject(call("POST", "$URL/api/redeem", "", JSONObject().put("code", clean).put("name", name).toString()))
+        val key = r.getString("key")
+        require(key.startsWith("dk_")) { "The tracker answered strangely. Try again." }
+        Vault.put(ctx, KEY, key)
+        cloud(ctx).edit().clear().apply()
+        saveAccess(ctx, r)
+        sync(ctx)
+    }
+
+    /** Forgets this phone's access key. A new code is needed to join again. */
+    fun disconnect(ctx: Context) {
+        Vault.put(ctx, KEY, null)
+        cloud(ctx).edit().clear().putString("status", "Disconnected.").apply()
+    }
+
+    /** Refreshes what this phone may do (level, max servers, limits). Throws. */
+    fun refreshAccess(ctx: Context): Access? {
+        if (!enabled(ctx)) return null
+        saveAccess(ctx, JSONObject(call("GET", "$URL/api/me", token(ctx), null)))
+        return access(ctx)
     }
 
     /** Today's Cloudflare usage, or null if the tracker can't be reached. */
@@ -67,11 +133,15 @@ object Cloud {
         try {
             val base = url(ctx)
             val token = token(ctx)
-            require(base.isNotBlank() && token.isNotBlank()) { "Enter the tracker address and token." }
+            require(token.startsWith("dk_")) { "Type an access code first." }
+            // What this phone may do can change in the owner's dashboard: refresh it every 10 minutes.
+            if (System.currentTimeMillis() - lastMe > 10 * 60_000L) saveAccess(ctx, JSONObject(call("GET", "$base/api/me", token, null)))
+            access(ctx)?.let { require(!it.paused) { "The owner paused this phone's access." } }
             // Servers with "Record history" on are the ones the tracker watches.
             val watch = ServerStore.load(ctx).filter { it.record }.map { key(it.address) }.distinct()
-            require(watch.size <= MAX_SERVERS) {
-                "The tracker can watch up to $MAX_SERVERS servers. Turn off history for some."
+            val max = maxServers(ctx)
+            require(watch.size <= max) {
+                "This phone can have the tracker watch $max server(s). Turn off history for some."
             }
             call("PUT", "$base/api/servers", token, JSONObject().put("servers", JSONArray(watch)).toString())
             var changed = false
@@ -95,9 +165,11 @@ object Cloud {
             } while (r.optBoolean("more") && ++pages < 50)
             val time = TimeFmt.dateTime(System.currentTimeMillis())
             setStatus(ctx, (listOf("Synced $time. Watching ${watch.size} server(s).") + notes).joinToString("\n"))
-            ctx.getSharedPreferences("cloud", 0).edit().putString("ok_key", key(ctx)).apply()
+            cloud(ctx).edit().putBoolean("ok", true).apply()
             return changed
         } catch (e: Exception) {
+            // The owner revoked this phone: forget the key so the code box shows again.
+            if (e is AccessGone) disconnect(ctx)
             setStatus(ctx, "Sync failed: " + explain(e))
             throw e
         }
@@ -105,14 +177,11 @@ object Cloud {
 
     /** Plain-English reason with what to do about it. */
     internal fun explain(e: Exception): String = when (e) {
-        is java.net.UnknownHostException ->
-            "Can't find that address. Check the tracker address (it ends in workers.dev) and that the phone is online."
+        is java.net.UnknownHostException -> "Can't reach the tracker. Check that the phone is online."
         is java.net.SocketTimeoutException -> "The tracker didn't answer in time. Check your internet and try again."
-        is java.net.MalformedURLException -> "The tracker address isn't valid. It should look like mc-status-tracker.NAME.workers.dev"
         is javax.net.ssl.SSLException, is java.net.ConnectException ->
-            "Couldn't connect to the tracker. Check the address and your internet, then try again."
-        is org.json.JSONException ->
-            "That address answered, but it isn't the tracker. Check the tracker address (it ends in workers.dev)."
+            "Couldn't connect to the tracker. Check your internet, then try again."
+        is org.json.JSONException -> "The tracker answered strangely. Try again later."
         else -> e.message ?: e.javaClass.simpleName
     }
 
@@ -122,8 +191,10 @@ object Cloud {
             c.requestMethod = method
             c.connectTimeout = 15_000
             c.readTimeout = 20_000
-            c.setRequestProperty("Authorization", "Bearer $token")
+            c.instanceFollowRedirects = false
+            if (token.isNotEmpty()) c.setRequestProperty("Authorization", "Bearer $token")
             c.setRequestProperty("Accept", "application/json")
+            c.setRequestProperty("X-App-Version", BuildConfig.VERSION_NAME)
             if (body != null) {
                 c.doOutput = true
                 c.setRequestProperty("Content-Type", "application/json")
@@ -133,15 +204,14 @@ object Cloud {
             val text = (if (code in 200..299) c.inputStream else c.errorStream)
                 ?.bufferedReader()?.use { it.readText() } ?: ""
             if (code !in 200..299) {
-                val msg = runCatching { JSONObject(text).optString("error") }.getOrNull()?.ifBlank { null }
+                val o = runCatching { JSONObject(text) }.getOrNull()
+                val msg = o?.optString("error")?.ifBlank { null }
+                if (code == 401 && o?.optBoolean("gone") == true) throw AccessGone(msg ?: "This phone's access was removed.")
                 throw IllegalStateException(
                     when {
-                        code == 401 -> "Wrong password. The Token here must exactly match the MC_TRACKER_TOKEN secret on GitHub. " +
-                            "If you changed that secret, run \"Deploy playtime tracker\" in GitHub Actions again first."
-                        code == 404 && msg == null -> "Nothing found at that address. Check the tracker address (it ends in workers.dev)."
-                        code == 503 && msg != null -> "$msg Then run \"Deploy playtime tracker\" in GitHub Actions again."
                         msg != null -> msg
-                        else -> "The tracker answered with error $code. Check the address and try again."
+                        code == 401 -> "The tracker didn't accept this phone. Ask the owner for a new access code."
+                        else -> "The tracker answered with error $code. Try again later."
                     }
                 )
             }
@@ -151,3 +221,6 @@ object Cloud {
         }
     }
 }
+
+/** The owner revoked this phone's access key. */
+class AccessGone(message: String) : IllegalStateException(message)
