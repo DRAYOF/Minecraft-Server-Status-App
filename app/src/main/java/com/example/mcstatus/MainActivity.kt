@@ -121,6 +121,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         TimeFmt.init(this)
         Accent.init(this)
+        Cloud.scrubOld(this)
         if (savedInstanceState == null) {
             handleIntent(intent)
             // Auto backup: every app open by default; otherwise make sure the next timed one is planned.
@@ -325,7 +326,7 @@ fun App() {
                     Text(if (refreshing) "Refreshing…" else "↻ Refresh")
                 }
                 TextButton(onClick = { showSettings = true }) { Text("Settings") }
-                if (Cloud.synced(ctx)) TextButton(onClick = { showChat = true }) { Text("Chat") }
+                if (Cloud.chatAllowed(ctx)) TextButton(onClick = { showChat = true }) { Text("Chat") }
             }
             if (servers.isEmpty()) Text("No servers yet.", color = Dim)
             LazyColumn(verticalArrangement = Arrangement.spacedBy(Gap.Card)) {
@@ -694,6 +695,7 @@ fun SettingsScreen(onBack: () -> Unit) {
     fun set(n: AppSettings) { cfg = n; SettingsStore.save(ctx, n) }
     // Cloudflare-only options (Game chat, Cloud only in Battery Saver) show only once the tracker has synced.
     var cloudOn by remember { mutableStateOf(Cloud.synced(ctx)) }
+    var confirmDisconnect by remember { mutableStateOf(false) }
     fun ignoring() = (ctx.getSystemService(Context.POWER_SERVICE) as PowerManager)
         .isIgnoringBatteryOptimizations(ctx.packageName)
     var unrestricted by remember { mutableStateOf(ignoring()) }
@@ -817,7 +819,7 @@ fun SettingsScreen(onBack: () -> Unit) {
             }
         }
 
-        if (cloudOn) Panel {
+        if (cloudOn && Cloud.chatAllowed(ctx)) Panel {
             Text("Game chat", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(Gap.Block))
             Text("Speed")
@@ -876,41 +878,95 @@ fun SettingsScreen(onBack: () -> Unit) {
         Panel {
             Text("Playtime tracker", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(Gap.Block))
-            var cUrl by remember { mutableStateOf(Cloud.url(ctx)) }
-            var cToken by remember { mutableStateOf(Cloud.token(ctx)) }
+            var joined by remember { mutableStateOf(Cloud.enabled(ctx)) }
+            var access by remember { mutableStateOf(Cloud.access(ctx)) }
+            var code by remember { mutableStateOf("") }
             var cStatus by remember { mutableStateOf(Cloud.status(ctx)) }
+            var cError by remember { mutableStateOf<String?>(null) }
             var cBusy by remember { mutableStateOf(false) }
-            OutlinedTextField(
-                cUrl, { cUrl = it }, Modifier.fillMaxWidth(), singleLine = true,
-                label = { Text("Tracker address") },
-                placeholder = { Text("mc-status-tracker.NAME.workers.dev") },
-            )
-            Spacer(Modifier.height(Gap.Item))
-            OutlinedTextField(
-                cToken, { cToken = it }, Modifier.fillMaxWidth(), singleLine = true,
-                label = { Text("Token") },
-                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
-            )
-            Spacer(Modifier.height(Gap.Block))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Gap.Item)) {
+            fun refresh() {
+                joined = Cloud.enabled(ctx); access = Cloud.access(ctx); cStatus = Cloud.status(ctx); cloudOn = Cloud.synced(ctx)
+            }
+            // Level and limits can change in the owner's dashboard: refresh when Settings opens.
+            LaunchedEffect(Unit) {
+                if (Cloud.enabled(ctx)) {
+                    withContext(Dispatchers.IO) { runCatching { Cloud.refreshAccess(ctx) } }
+                    refresh()
+                }
+            }
+            if (!joined) {
+                OutlinedTextField(
+                    code, { v -> code = v.uppercase().filter { it.isLetterOrDigit() || it == '-' || it == ' ' }.take(20); cError = null },
+                    Modifier.fillMaxWidth(), singleLine = true,
+                    label = { Text("Access code") },
+                    placeholder = { Text("XXXX-XXXX-XXXX") },
+                    isError = cError != null,
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                        capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.Characters, autoCorrect = false,
+                        keyboardType = androidx.compose.ui.text.input.KeyboardType.Password,
+                    ),
+                )
+                cError?.let {
+                    Spacer(Modifier.height(Gap.Line))
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+                Spacer(Modifier.height(Gap.Block))
                 Button(
                     onClick = {
-                        Cloud.save(ctx, cUrl, cToken)
-                        cUrl = Cloud.url(ctx)
-                        cBusy = true
+                        cBusy = true; cError = null
                         scope.launch {
-                            withContext(Dispatchers.IO) { runCatching { Cloud.sync(ctx) } }
-                            cStatus = Cloud.status(ctx)
-                            cloudOn = Cloud.synced(ctx)
+                            val r = withContext(Dispatchers.IO) { runCatching { Cloud.redeem(ctx, code) } }
+                            r.onFailure { e -> if (!Cloud.enabled(ctx)) cError = if (e is Exception) Cloud.explain(e) else e.toString() }
+                            if (Cloud.enabled(ctx)) code = ""
+                            refresh()
                             cBusy = false
                         }
                     },
-                    enabled = !cBusy && cUrl.isNotBlank() && cToken.isNotBlank(), modifier = Modifier.weight(1f),
-                ) { Text(if (cBusy) "Syncing…" else "Save & sync") }
-                if (Cloud.enabled(ctx)) OutlinedButton(
-                    onClick = { Cloud.save(ctx, "", ""); cUrl = ""; cToken = ""; cStatus = "Tracker off."; cloudOn = false },
-                    enabled = !cBusy, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, LineColor),
-                ) { Text("Turn off") }
+                    enabled = !cBusy && code.count { it.isLetterOrDigit() } >= 8, modifier = Modifier.fillMaxWidth(),
+                ) { Text(if (cBusy) "Connecting…" else "Connect") }
+            } else {
+                val a = access
+                Row(Modifier.fillMaxWidth().height(Gap.Row), verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (a?.paused == true) "Paused" else "Connected", Modifier.weight(1f).padding(end = Gap.Block))
+                    if (a != null) Text(
+                        a.label, color = Accent.color, style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.border(1.dp, Accent.color, RoundedCornerShape(50)).padding(horizontal = 10.dp, vertical = 3.dp),
+                    )
+                }
+                if (a != null) {
+                    val used = ServerStore.load(ctx).filter { it.record }.map { Cloud.key(it.address) }.distinct().size
+                    Row(Modifier.fillMaxWidth().height(Gap.Row), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Servers", Modifier.weight(1f))
+                        Text("$used of ${a.maxServers}", color = Dim)
+                    }
+                }
+                Spacer(Modifier.height(Gap.Item))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Gap.Item)) {
+                    Button(
+                        onClick = {
+                            cBusy = true
+                            scope.launch {
+                                withContext(Dispatchers.IO) { runCatching { Cloud.refreshAccess(ctx); Cloud.sync(ctx) } }
+                                refresh()
+                                cBusy = false
+                            }
+                        },
+                        enabled = !cBusy, modifier = Modifier.weight(1f),
+                    ) { Text(if (cBusy) "Syncing…" else "Sync now") }
+                    OutlinedButton(
+                        onClick = { confirmDisconnect = true },
+                        enabled = !cBusy, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, LineColor),
+                    ) { Text("Disconnect") }
+                }
+                if (confirmDisconnect) AlertDialog(
+                    onDismissRequest = { confirmDisconnect = false },
+                    title = { Text("Disconnect?") },
+                    text = { Text("You'll need a new access code to connect again. Saved history stays.") },
+                    confirmButton = {
+                        TextButton(onClick = { Cloud.disconnect(ctx); confirmDisconnect = false; refresh() }) { Text("Disconnect") }
+                    },
+                    dismissButton = { TextButton(onClick = { confirmDisconnect = false }) { Text("Cancel") } },
+                )
             }
             if (cStatus.isNotBlank()) {
                 Spacer(Modifier.height(Gap.Item))

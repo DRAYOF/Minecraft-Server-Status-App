@@ -90,7 +90,8 @@ fun ChatScreen(onBack: () -> Unit) {
     var loaded by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val list = rememberLazyListState()
-    val setUp = Cloud.enabled(ctx)
+    val setUp = Cloud.chatAllowed(ctx)
+    val canSend = Cloud.sendAllowed(ctx)
     var draft by remember { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
     var lastSentId by remember { mutableLongStateOf(0L) }
@@ -183,11 +184,11 @@ fun ChatScreen(onBack: () -> Unit) {
             }
         }
 
-        // ---------- reply box ----------
+        // ---------- reply box (only for "Full" access codes) ----------
         val g = game
         val inServer = setUp && error == null && g != null && g.server != null && serverNow - g.seen <= ChatApi.STALE_MS
-        Spacer(Modifier.height(Gap.Block))
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        if (canSend) Spacer(Modifier.height(Gap.Block))
+        if (canSend) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
                 draft, { if (it.length <= ChatApi.MAX_TEXT) draft = it.replace("\n", " ") },
                 Modifier.weight(1f), singleLine = true, enabled = inServer,
@@ -220,7 +221,7 @@ fun ChatScreen(onBack: () -> Unit) {
             last.status == "expired" -> "Not sent: the game didn't pick it up within a minute."
             else -> "Not sent: ${last.note ?: "unknown reason"}"
         }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = Gap.Line)) {
+        if (canSend) Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = Gap.Line)) {
             Text(status ?: "", color = ChatDim, fontSize = 13.sp, modifier = Modifier.weight(1f))
             if (draft.isNotEmpty()) Text("${draft.length}/${ChatApi.MAX_TEXT}", color = ChatDim, fontSize = 13.sp)
         }
