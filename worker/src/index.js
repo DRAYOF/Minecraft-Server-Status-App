@@ -7,12 +7,16 @@
 //   phone  = a key "dk_..." the app got once for a one-time access code. What it may do is set per phone
 //            in the dashboard: level play (playtime) / read (+ read chat) / full (+ send chat), max servers,
 //            daily request limit, paused. Requests are counted per phone per day.
-//   owner  = the TOKEN secret (MC_TRACKER_TOKEN): the chat mod on the owner's PC (and older app versions).
+//   mod    = a key "dk_..." the chat mod on a PC got for the SAME access code as the person's phone. One code joins
+//            once from the app and once from the mod; both keys belong to one user, with usage counted together.
+//            The mod may only post chat (level read), and at level full also pick up app messages to send in game.
+//   owner  = the TOKEN secret (MC_TRACKER_TOKEN): older chat mods and app versions. Not needed once the mod uses a code.
 //   admin  = the ADMIN secret, typed into the dashboard app. Only manages access; never reads sessions or chat.
 //
 // Endpoints:
 //   GET    /                         -> plain "running" text, no data
-//   POST   /api/redeem               -> no token: {"code","name"} -> {"key", level, maxServers, ...}. The code then stops working.
+//   POST   /api/redeem               -> no token: {"code","name","client"} -> {"key", level, maxServers, ...}.
+//                                       Each code works once for the app and once for the chat mod (client "mod").
 //   GET    /api/me                   -> phone: its level, limits and requests used today
 //   (GET /api/sessions with ?v=<change number the phone has> also returns "access" {level, limits, settings}
 //    once whenever the owner changed something, so changes reach the phone with no extra request.)
@@ -20,13 +24,14 @@
 //   GET    /api/sessions             -> phone/owner: sessions changed since ?cursor=..., plus every session still open
 //                                       (a phone only gets the servers it asked for)
 //   GET    /api/usage                -> phone/owner: requests counted today and yesterday (UTC days)
-//   POST   /api/chat                 -> owner (chat mod): {"server","player","lines":[...],"done":[...]} -> {"outbox"}
+//   POST   /api/chat                 -> mod key or owner (chat mod): {"server","player","lines":[...],"done":[...]} -> {"outbox"}
 //   GET    /api/chat                 -> phone (read/full) or owner: chat lines with id > ?after=...
 //   POST   /api/chat/send            -> phone (full) or owner: {"text","server"}: a line or /command to send as the player
 //   GET    /api/admin                -> admin: codes, phones (with request stats), server counts
 //   POST   /api/admin/invites        -> admin: {"note","level","maxServers","dailyLimit"} -> a new one-time code (7 days)
 //   DELETE /api/admin/invites/CODE   -> admin: cancel an unused code
-//   POST   /api/admin/devices/ID     -> admin (PATCH also works): {"name","level","maxServers","dailyLimit","paused","resetCount"}
+//   POST   /api/admin/devices/ID     -> admin (PATCH also works): {"name","level","maxServers","dailyLimit","paused","resetCount",
+//                                       "unlink":"app"|"mod"} (unlink = cut off just the phone or just the chat mod)
 //   POST   /api/admin/credits        -> admin: {"items":[{"color":"#RRGGBB","name","role","note"}]} credits page (write only, sent with sync)
 //   DELETE /api/admin/devices/ID     -> admin: revoke a phone (its key stops working, its servers are dropped)
 import { connect } from "cloudflare:sockets";
@@ -63,6 +68,8 @@ const CODE_ABC = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 // What an access code allows: play = playtime only, read = playtime + read game chat, full = also send chat.
 const LEVELS = ["play", "read", "full"];
 const CHAT_NOT_ALLOWED = "This access code is for playtime only. Ask the owner for chat access.";
+const MOD_NO_SEND = "The chat mod isn't allowed to send. The owner can change that in the dashboard.";
+const noKey = () => "none:" + b64url(crypto.getRandomValues(new Uint8Array(9))); // never matches a real key hash
 
 const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
 
@@ -298,6 +305,16 @@ export class Tracker extends DurableObject {
     if (!dcols.includes("acked")) this.sql.exec("ALTER TABLE devices ADD COLUMN acked INTEGER NOT NULL DEFAULT 0");
     // v6: credits easter egg: colours the owner adds (hex), each credited to a person. Same for every phone.
     this.sql.exec("CREATE TABLE IF NOT EXISTS credits (pos INTEGER PRIMARY KEY, color TEXT NOT NULL, name TEXT NOT NULL, role TEXT, note TEXT)");
+    // v7: one user = the phone app and (optionally) the chat mod on their PC, joined with the same code.
+    // The mod has its own key (mod_hash). A user whose phone hasn't joined (or was cut off) has key_hash "none:...".
+    if (!dcols.includes("mod_hash")) {
+      this.sql.exec("ALTER TABLE devices ADD COLUMN mod_hash TEXT");
+      this.sql.exec("ALTER TABLE devices ADD COLUMN mod_seen INTEGER");
+      this.sql.exec("ALTER TABLE devices ADD COLUMN mod_app TEXT");
+    }
+    this.sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS devices_mod ON devices(mod_hash)");
+    const icols = this.sql.exec("PRAGMA table_info(invites)").toArray().map((c) => c.name);
+    if (!icols.includes("mod_used")) this.sql.exec("ALTER TABLE invites ADD COLUMN mod_used INTEGER");
     // First start with v4: the servers watched so far are the owner's.
     if (!this.sql.exec("SELECT COUNT(*) AS n FROM device_servers").one().n)
       this.sql.exec("INSERT OR IGNORE INTO device_servers(device, address) SELECT ?, address FROM servers", OWNER);
@@ -347,9 +364,12 @@ export class Tracker extends DurableObject {
 
   /** The phone with this key hash, or null. Updates its "last seen" and app version now and then. */
   device(hash, now, app) {
-    const d = this.sql.exec("SELECT * FROM devices WHERE key_hash=?", hash).toArray()[0] || null;
-    if (d && (now - (d.seen || 0) >= DEVICE_TOUCH_MS || (app && app !== d.app)))
-      this.sql.exec("UPDATE devices SET seen=?, app=COALESCE(?, app) WHERE id=?", now, app || null, d.id);
+    const d = this.sql.exec("SELECT * FROM devices WHERE key_hash=? OR mod_hash=?", hash, hash).toArray()[0] || null;
+    if (!d) return null;
+    d.client = d.mod_hash === hash ? "mod" : "app";
+    const [seen, ver, col] = d.client === "mod" ? [d.mod_seen, d.mod_app, "mod_"] : [d.seen, d.app, ""];
+    if (now - (seen || 0) >= DEVICE_TOUCH_MS || (app && app !== ver))
+      this.sql.exec(`UPDATE devices SET ${col}seen=?, ${col}app=COALESCE(?, ${col}app) WHERE id=?`, now, app || null, d.id);
     return d;
   }
 
@@ -358,7 +378,7 @@ export class Tracker extends DurableObject {
     return {
       name: d.name, level: d.level, maxServers: d.max_servers, dailyLimit: d.daily_limit,
       usedToday: used, paused: !!d.paused, chat: d.level !== "play", send: d.level === "full",
-      ver: d.ver || 1, settings: d.push ? JSON.parse(d.push) : {},
+      ver: d.ver || 1, settings: d.push ? JSON.parse(d.push) : {}, mod: !!d.mod_hash,
     };
   }
 
@@ -395,14 +415,22 @@ export class Tracker extends DurableObject {
   asDevice(hash, op, args, now, app) {
     this.bump(now);
     const d = this.device(hash, now, app);
-    if (!d) return { error: "This phone's access was removed. Ask the owner for a new access code.", status: 401, gone: true };
-    const kind = op.startsWith("chat") ? "chat" : op === "sessions" ? "sync" : "other";
+    if (!d) return { error: "This access was removed. Ask the owner for a new access code.", status: 401, gone: true };
+    const mod = d.client === "mod";
+    // Usage is counted per user (phone + chat mod together); "mod" = posts from the chat mod.
+    const kind = mod ? "mod" : op.startsWith("chat") ? "chat" : op === "sessions" ? "sync" : "other";
     this.countDevice(d.id, kind, now);
     const used = this.deviceToday(d.id, now);
     if (op === "me") return Tracker.me(d, used);
-    if (d.paused) return { error: "The owner paused this phone's access.", status: 403 };
+    if (d.paused) return { error: "The owner paused this access.", status: 403 };
     if (d.daily_limit > 0 && used > d.daily_limit)
-      return { error: "This phone reached its daily request limit. It resets at midnight UTC.", status: 429 };
+      return { error: "This access code reached its daily request limit. It resets at midnight UTC.", status: 429 };
+    // The chat mod may only post chat (needs chat access); the phone may never post chat as the mod.
+    if (mod !== (op === "chatPost")) return { error: mod ? "A chat mod key can only send chat." : "Not allowed with an access code.", status: 403 };
+    if (mod) {
+      if (d.level === "play") return { error: "This access code doesn't include game chat. Ask the owner for chat access.", status: 403 };
+      return this.chatPost(args, now, true, d.level === "full");
+    }
     if (op === "servers") {
       if (args.length > d.max_servers)
         return { error: `This phone can track at most ${d.max_servers} server(s). Turn off history for some.`, status: 400 };
@@ -433,22 +461,43 @@ export class Tracker extends DurableObject {
     return new Set(this.sql.exec("SELECT address FROM device_servers WHERE device=?", id).toArray().map((r) => r.address));
   }
 
-  /** Swaps a one-time code for a new phone key. The code can't be used again. */
-  redeem(code, keyHash, name, now, app) {
+  /**
+   * Swaps a code for a key. Each code works once for the phone app and once for the chat mod (client "mod");
+   * both keys belong to the same user, so the dashboard shows one entry with their usage together.
+   */
+  redeem(code, keyHash, name, now, app, client) {
     this.bump(now);
+    const isMod = client === "mod";
     const c = cleanCode(code);
     const inv = c ? this.sql.exec("SELECT * FROM invites WHERE replace(code,'-','')=?", c).toArray()[0] : null;
     if (!inv) return { error: "That code doesn't work. Check it, or ask the owner for a new one.", status: 403 };
-    if (inv.used) return { error: "That code was already used. Each code works once. Ask the owner for a new one.", status: 403 };
+    const where = isMod ? "the chat mod" : "an app";
+    if (isMod ? inv.mod_used : inv.used)
+      return { error: `That code was already used by ${where}. Ask the owner for a new one.`, status: 403 };
     if (inv.expires < now) return { error: "That code has expired. Ask the owner for a new one.", status: 403 };
-    if (this.sql.exec("SELECT COUNT(*) AS n FROM devices").one().n >= DEVICE_MAX)
-      return { error: "The tracker is full. Ask the owner to remove an old phone.", status: 403 };
-    const id = "d" + b64url(crypto.getRandomValues(new Uint8Array(6)));
-    this.sql.exec("INSERT INTO devices(id, key_hash, name, level, max_servers, daily_limit, created, seen, app) VALUES(?,?,?,?,?,?,?,?,?)",
-      id, keyHash, inv.note || String(name || "").slice(0, 40) || "Phone", inv.level, inv.max_servers, inv.daily_limit, now, now, app || null);
-    this.sql.exec("UPDATE invites SET used=?, device=? WHERE code=?", now, id, inv.code);
-    const d = this.sql.exec("SELECT * FROM devices WHERE id=?", id).one();
-    return { ok: true, ...Tracker.me(d, 0), credits: this.credits() };
+    let d = inv.device ? this.sql.exec("SELECT * FROM devices WHERE id=?", inv.device).toArray()[0] : null;
+    if (inv.device && !d) return { error: "That code was cancelled. Ask the owner for a new one.", status: 403 };
+    if (isMod && (d ? d.level : inv.level) === "play")
+      return { error: "This access code is for playtime only, not game chat. Ask the owner for chat access.", status: 403 };
+    if (!d) {
+      if (this.sql.exec("SELECT COUNT(*) AS n FROM devices").one().n >= DEVICE_MAX)
+        return { error: "The tracker is full. Ask the owner to remove an old user.", status: 403 };
+      const id = "d" + b64url(crypto.getRandomValues(new Uint8Array(6)));
+      const label = inv.note || (!isMod && String(name || "").slice(0, 40)) || (isMod ? "PC" : "Phone");
+      this.sql.exec("INSERT INTO devices(id, key_hash, name, level, max_servers, daily_limit, created, seen, app) VALUES(?,?,?,?,?,?,?,?,?)",
+        id, isMod ? noKey() : keyHash, label, inv.level, inv.max_servers, inv.daily_limit, now, isMod ? null : now, isMod ? null : app || null);
+      d = { id };
+    } else if (!isMod) {
+      this.sql.exec("UPDATE devices SET key_hash=?, seen=?, app=? WHERE id=?", keyHash, now, app || null, d.id);
+    }
+    if (isMod) {
+      this.sql.exec("UPDATE devices SET mod_hash=?, mod_seen=?, mod_app=? WHERE id=?", keyHash, now, app || null, d.id);
+      this.sql.exec("UPDATE invites SET mod_used=?, device=? WHERE code=?", now, d.id, inv.code);
+    } else {
+      this.sql.exec("UPDATE invites SET used=?, device=? WHERE code=?", now, d.id, inv.code);
+    }
+    d = this.sql.exec("SELECT * FROM devices WHERE id=?", d.id).one();
+    return { ok: true, ...Tracker.me(d, this.deviceToday(d.id, now)), credits: isMod ? [] : this.credits() };
   }
 
   // ---------- owner's dashboard (ADMIN secret) ----------
@@ -466,15 +515,20 @@ export class Tracker extends DurableObject {
       watched: [...new Set(servers.map((s) => s.address))].length,
       ownerServers: servers.filter((s) => s.device === OWNER).map((s) => s.address),
       invites: this.sql.exec(
-        "SELECT code, note, level, max_servers AS maxServers, daily_limit AS dailyLimit, created, expires FROM invites " +
-        "WHERE used IS NULL AND expires >= ? ORDER BY created DESC", now).toArray(),
+        "SELECT code, note, level, max_servers AS maxServers, daily_limit AS dailyLimit, created, expires, " +
+        "used IS NOT NULL AS appJoined, mod_used IS NOT NULL AS modJoined FROM invites " +
+        // still listed while a part can join: the app, or the chat mod (codes with chat access)
+        "WHERE expires >= ? AND (used IS NULL OR (mod_used IS NULL AND level <> 'play')) ORDER BY created DESC", now).toArray()
+        .map((r) => ({ ...r, appJoined: !!r.appJoined, modJoined: !!r.modJoined })),
       devices: this.sql.exec("SELECT * FROM devices ORDER BY created").toArray().map((d) => {
         const per = this.deviceDays(d.id);
         const daily = days.map((day) => sum(per[day]));
         const today = per[days[6]] || {};
         return {
           id: d.id, name: d.name, level: d.level, maxServers: d.max_servers, dailyLimit: d.daily_limit,
-          paused: !!d.paused, created: d.created, seen: d.seen, app: d.app,
+          paused: !!d.paused, created: d.created,
+          hasApp: !String(d.key_hash).startsWith("none:"), seen: d.seen, app: d.app,
+          hasMod: !!d.mod_hash, modSeen: d.mod_seen, modApp: d.mod_app, modToday: today.mod || 0,
           delivered: (d.acked || 0) === (d.ver || 1), // the phone has the latest changes (settings are never sent back)
           servers: servers.filter((s) => s.device === d.id).map((s) => s.address),
           today: sum(today), chatToday: today.chat || 0, syncToday: today.sync || 0,
@@ -505,7 +559,10 @@ export class Tracker extends DurableObject {
 
   cancelInvite(code, now) {
     this.bump(now);
-    this.sql.exec("DELETE FROM invites WHERE replace(code,'-','')=? AND used IS NULL", cleanCode(code));
+    const c = cleanCode(code);
+    this.sql.exec("DELETE FROM invites WHERE replace(code,'-','')=? AND used IS NULL AND mod_used IS NULL", c);
+    // Half used (e.g. the app joined): just stop the other half from joining.
+    this.sql.exec("UPDATE invites SET expires=? WHERE replace(code,'-','')=?", now - 1, c);
     return { ok: true };
   }
 
@@ -533,6 +590,18 @@ export class Tracker extends DurableObject {
     if (mine.length > max) {
       for (const a of mine.slice(max)) this.sql.exec("DELETE FROM device_servers WHERE device=? AND address=?", id, a);
       this.applyServers();
+    }
+    if (body.unlink === "mod" || body.unlink === "app") {
+      const fresh = this.sql.exec("SELECT key_hash, mod_hash FROM devices WHERE id=?", id).one();
+      const appLeft = body.unlink === "mod" && !String(fresh.key_hash).startsWith("none:");
+      const modLeft = body.unlink === "app" && !!fresh.mod_hash;
+      if (!appLeft && !modLeft) return this.removeDevice(id, now); // nothing left: remove the user
+      if (body.unlink === "mod") this.sql.exec("UPDATE devices SET mod_hash=NULL, mod_seen=NULL, mod_app=NULL WHERE id=?", id);
+      else {
+        this.sql.exec("UPDATE devices SET key_hash=?, seen=NULL, app=NULL WHERE id=?", noKey(), id);
+        this.sql.exec("DELETE FROM device_servers WHERE device=?", id); // servers belong to the phone
+        this.applyServers();
+      }
     }
     if (body.resetCount) {
       const day = dayOf(now);
@@ -584,8 +653,9 @@ export class Tracker extends DurableObject {
     return { today: get(today), yesterday: get(yest), limit: DAILY_LIMIT, resetsAt: reset, now };
   }
 
-  chatPost(body, now) {
-    this.bump(now);
+  /** From the chat mod. send = it may pick up app messages (owner token, or a mod key at level full). */
+  chatPost(body, now, counted = false, send = true) {
+    if (!counted) this.bump(now);
     const server = String((body && body.server) || "").slice(0, 255) || null;
     const player = String((body && body.player) || "").slice(0, 32) || null;
     const lines = Array.isArray(body && body.lines) ? body.lines.slice(-CHAT_MAX_BATCH) : [];
@@ -615,6 +685,10 @@ export class Tracker extends DurableObject {
         d.ok ? "sent" : "failed", now, d.note ? String(d.note).slice(0, 200) : null, d.id);
     }
     this.expireOut(now);
+    if (!send) { // tell the app straight away instead of letting its messages time out
+      this.sql.exec("UPDATE chat_out SET status='failed', done_t=?, note=? WHERE status='pending'", now, MOD_NO_SEND);
+      return { ok: true, outbox: [], watching, every: watching ? g.app_every || 1000 : null };
+    }
     const outbox = this.sql.exec(
       "SELECT id, server, text FROM chat_out WHERE status='pending' ORDER BY id LIMIT ?", OUT_MAX_PENDING).toArray();
     return { ok: true, outbox, watching, every: watching ? g.app_every || 1000 : null };
@@ -842,7 +916,7 @@ export default {
       const body = await req.json().catch(() => null);
       if (!body || !cleanCode(body.code)) return json({ error: "Type the access code." }, 400);
       const key = newDeviceKey();
-      const r = await stub(env).redeem(body.code, await sha256(key), body.name, now, appVersion(req));
+      const r = await stub(env).redeem(body.code, await sha256(key), body.name, now, appVersion(req), body.client === "mod" ? "mod" : "app");
       return r.error ? reply(r) : json({ ...r, key });
     }
 
@@ -885,6 +959,11 @@ export default {
       if (path === "/api/chat" && req.method === "GET")
         return ask("chatGet", { after: url.searchParams.get("after"), fast: url.searchParams.get("fast") === "1", every: url.searchParams.get("every") });
       if (path === "/api/chat/send" && req.method === "POST") return ask("chatSend", (await req.json().catch(() => null)) || {});
+      if (path === "/api/chat" && req.method === "POST") {
+        const body = await req.json().catch(() => null);
+        if (!body) return json({ error: "Send JSON." }, 400);
+        return ask("chatPost", body);
+      }
       return json({ error: "Not allowed with an access code." }, 403);
     }
 

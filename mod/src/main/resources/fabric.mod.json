@@ -3,7 +3,7 @@
 	"id": "mcstatus-chat",
 	"version": "${version}",
 	"name": "MC Status Chat Bridge",
-	"description": "Copies the chat you see in multiplayer to your MC Status tracker, so the MC Status Android app can show it. Read-only: it never sends anything in game.",
+	"description": "Copies the chat you see in multiplayer to your MC Status tracker, so the MC Status app can show it. Joins with a one-time access code from the owner. Sending in game is off unless allowed.",
 	"authors": ["DRAYOF"],
 	"contact": { "sources": "https://github.com/DRAYOF/Minecraft-Server-Status-App" },
 	"license": "MIT",
