@@ -276,6 +276,10 @@ fun App() {
                     }
                 }.awaitAll()
             }
+            // A recorded server didn't answer the phone: confirm with Cloudflare right away
+            // instead of trusting the phone's connection.
+            if (servers.any { it.record && statuses[it.id] is UiState.Err } && Cloud.synced(ctx) &&
+                withContext(Dispatchers.IO) { Cloud.syncIfDue(ctx, 30_000L) }) histTick++
             refreshing = false
             delay(SettingsStore.load(ctx).uiRefreshSec * 1000L)
         }

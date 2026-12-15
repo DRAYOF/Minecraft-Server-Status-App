@@ -678,7 +678,9 @@ fun LazyListScope.historyItems(
  */
 fun isOnlineNow(m: MemberStats, live: UiState?): Boolean = when (live) {
     null -> m.online
-    is UiState.Err -> false // server not answering: nobody is shown as online
+    // The phone can't reach the server (often just a weak signal): ask Cloudflare instead.
+    // Without the tracker, nobody is shown as online.
+    is UiState.Err -> m.cloudOnline ?: false
     is UiState.Ok -> {
         val s = live.s
         when {

@@ -8,6 +8,17 @@ import java.util.TimeZone
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** The phone's own internet connection. */
+object Net {
+    /** True when the phone has a network that Android has confirmed really reaches the internet. */
+    fun phoneOnline(ctx: Context): Boolean = runCatching {
+        val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }.getOrDefault(true)
+}
+
 /** Per-member summary built from recorded sessions. */
 class MemberStats(
     val name: String,
@@ -21,6 +32,7 @@ class MemberStats(
     val windowStart: Int?,      // start hour of the busiest 3-hour window
     val activeDays: Int,
     val log: PlayLog,           // every day's playtime, for browsing past weeks and months
+    val cloudOnline: Boolean?,  // what the Cloudflare tracker says right now; null when it doesn't watch this server
 ) {
     /** The current week. */
     val week: WeekStats = log.week(0)
@@ -237,8 +249,13 @@ object Sessions {
                 if (it.moveToFirst()) it.getLong(0) else null
             }
             val open = HashMap<String, Long>() // player -> session id
-            db.rawQuery("SELECT id, player FROM sessions WHERE server_id=? AND open=1", arrayOf(serverId)).use { c ->
-                while (c.moveToNext()) open[c.getString(1)] = c.getLong(0)
+            db.rawQuery("SELECT id, player FROM sessions WHERE server_id=? AND open=1 ORDER BY start_ms", arrayOf(serverId)).use { c ->
+                while (c.moveToNext()) {
+                    // A player can only be in one session at a time: close any older duplicate.
+                    open.put(c.getString(1), c.getLong(0))?.let { old ->
+                        db.execSQL("UPDATE sessions SET open=0 WHERE id=?", arrayOf<Any>(old))
+                    }
+                }
             }
             if (last != null && now - last > gap) {
                 db.execSQL("UPDATE sessions SET open=0 WHERE server_id=? AND open=1", arrayOf<Any>(serverId))
@@ -270,13 +287,19 @@ object Sessions {
      * Call after every ping. When the server stops answering ([ok] false) [OFFLINE_AFTER_FAILS] times
      * in a row, it is treated as turned off: every open session ends at the last time its player was seen.
      * One retry avoids splitting sessions over a single dropped ping.
+     *
+     * A failed ping only means "the server is off" when the phone's own connection is good. If the phone
+     * has no working internet, the failure is ignored. If the Cloudflare tracker is set up, the phone
+     * never closes sessions on failed pings at all: the tracker checks from a steady connection and
+     * decides (see [history]), so a weak phone signal can't split one session into two.
      */
     @Synchronized
     fun pingResult(ctx: Context, serverId: String, ok: Boolean) {
         if (ok) { fails.remove(serverId); return }
+        if (!Net.phoneOnline(ctx)) return
         val n = (fails[serverId] ?: 0) + 1
         fails[serverId] = n
-        if (n == OFFLINE_AFTER_FAILS)
+        if (n == OFFLINE_AFTER_FAILS && !Cloud.synced(ctx))
             db(ctx).execSQL("UPDATE sessions SET open=0 WHERE server_id=? AND open=1", arrayOf<Any>(serverId))
     }
 
@@ -376,10 +399,18 @@ object Sessions {
 
     /** Saves sessions downloaded from the tracker. Returns true if anything was received. */
     @Synchronized
-    fun storeCloud(ctx: Context, url: String, rows: JSONArray, cursor: String): Boolean {
+    fun storeCloud(ctx: Context, url: String, rows: JSONArray, cursor: String, servers: JSONArray, at: Long): Boolean {
         val db = db(ctx)
         db.beginTransaction()
         try {
+            // When the tracker last checked each server: up to then, the tracker is the source of truth.
+            for (i in 0 until servers.length()) {
+                val sv = servers.getJSONObject(i)
+                val a = sv.optString("address")
+                val t = if (sv.isNull("lastCheck")) 0L else minOf(sv.optLong("lastCheck"), at)
+                if (a.isNotBlank() && t > 0)
+                    db.execSQL("INSERT OR REPLACE INTO cloud_meta(k, v) VALUES(?, ?)", arrayOf<Any>("at:$a", t.toString()))
+            }
             for (i in 0 until rows.length()) {
                 val r = rows.getJSONObject(i)
                 db.execSQL(
@@ -395,6 +426,14 @@ object Sessions {
             db.endTransaction()
         }
         return rows.length() > 0
+    }
+
+    /** When the tracker last checked [address], or null if it doesn't watch it (or isn't set up). */
+    private fun cloudCheckedAt(ctx: Context, db: SQLiteDatabase, address: String?): Long? {
+        if (address == null || !Cloud.synced(ctx)) return null
+        return db.rawQuery("SELECT v FROM cloud_meta WHERE k=?", arrayOf("at:$address")).use {
+            if (it.moveToFirst()) it.getString(0).toLongOrNull() else null
+        }
     }
 
     private fun addressOf(ctx: Context, serverId: String): String? =
@@ -490,7 +529,11 @@ object Sessions {
         val db = db(ctx)
         val gap = gapMs(ctx)
         val alias = merges(db, serverId)
-        val rows = LinkedHashMap<String, MutableList<LongArray>>() // member -> [start, end, open]
+        val address = addressOf(ctx, serverId)
+        // Cloudflare is the source of truth up to its last check of this server. The phone's own
+        // "still open" only counts when it is newer than that (e.g. someone joined a minute ago).
+        val cloudAt = cloudCheckedAt(ctx, db, address)
+        val rows = LinkedHashMap<String, MutableList<LongArray>>() // member -> [start, end, open, from cloud]
         val names = HashMap<String, MutableSet<String>>()          // member -> usernames seen
         db.rawQuery(
             "SELECT player, start_ms, end_ms, open FROM sessions WHERE server_id=? ORDER BY start_ms",
@@ -500,30 +543,39 @@ object Sessions {
                 val p = c.getString(0)
                 val m = alias[p] ?: p
                 names.getOrPut(m) { mutableSetOf() }.add(p)
-                rows.getOrPut(m) { mutableListOf() }.add(longArrayOf(c.getLong(1), c.getLong(2), c.getLong(3)))
+                val end = c.getLong(2)
+                val open = if (c.getLong(3) == 1L && (cloudAt == null || end > cloudAt)) 1L else 0L
+                rows.getOrPut(m) { mutableListOf() }.add(longArrayOf(c.getLong(1), end, open, 0L))
             }
         }
         // Sessions from the cloud tracker. The phone and the tracker often saw the same play time;
         // the fold below counts it once.
-        for ((p, s) in cloudRows(db, addressOf(ctx, serverId))) {
+        val cloudOpen = HashSet<String>() // members the tracker says are online right now
+        for ((p, s) in cloudRows(db, address)) {
             val m = alias[p] ?: p
             names.getOrPut(m) { mutableSetOf() }.add(p)
-            rows.getOrPut(m) { mutableListOf() }.add(s)
+            rows.getOrPut(m) { mutableListOf() }.add(longArrayOf(s[0], s[1], s[2], 1L))
+            if (s[2] == 1L && now - s[1] <= gap) cloudOpen.add(m)
         }
         // Merged usernames not seen yet still show on the member's card.
         for ((p, m) in alias) if (m in names) names.getValue(m).add(p)
         // Fold overlapping sessions (phone + tracker, or one person on two accounts at once) so
-        // time is counted once.
+        // time is counted once. If the tracker still had someone online when it last checked and the
+        // phone sees them again within the gap, they never left: the phone just lost its connection
+        // (or the tracker's data is a minute behind), so it is one session, not two.
         for (e in rows.entries) {
             val list = e.value.sortedBy { it[0] }
             val out = mutableListOf<LongArray>()
             for (s in list) {
                 val cur = out.lastOrNull()
-                if (cur != null && s[0] <= cur[1]) {
-                    if (s[1] >= cur[1]) { cur[1] = s[1]; cur[2] = s[2] }
+                val cloudStillOn = cur != null && cur[3] == 1L && cur[2] == 1L && s[0] - cur[1] <= gap
+                if (cur != null && (s[0] <= cur[1] || cloudStillOn)) {
+                    if (s[1] >= cur[1]) { cur[1] = s[1]; cur[2] = s[2]; cur[3] = s[3] }
                     else if (s[2] == 1L) cur[2] = 1L
                 } else out.add(s.copyOf())
             }
+            // Only the latest session can still be going.
+            for (i in 0 until out.size - 1) out[i][2] = 0L
             e.setValue(out)
         }
         var minStart = Long.MAX_VALUE
@@ -595,6 +647,7 @@ object Sessions {
                 last[2] == 1L && now - last[1] <= gap,
                 hours, if (best >= 0) best else null, maxOf(daily.count { it.value > 0 }, 1),
                 PlayLog(daily, dailyCount, spans.map { PlaySession(it[0], it[1], it[2], it[3] == 1L) }, list.first()[0], now),
+                if (cloudAt == null) null else name in cloudOpen,
             )
         }.sortedWith(compareByDescending<MemberStats> { it.online }.thenByDescending { it.lastEnd })
         return History(if (minStart == Long.MAX_VALUE) null else minStart, total, members)
