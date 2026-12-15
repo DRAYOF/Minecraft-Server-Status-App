@@ -40,7 +40,8 @@ object SettingsStore {
             p.getBoolean("notify_join", true), p.getBoolean("notify_leave", true),
             p.getBoolean("notify_count", true), p.getBoolean("notify_server", true),
             p.getBoolean("use_24h", true),
-            p.getInt("chat_poll", 1), p.getInt("chat_idle", 10),
+            // The tracker's owner can set these for this phone from the dashboard; theirs wins.
+            Cloud.forced(ctx, "chatSpeed") ?: p.getInt("chat_poll", 1), Cloud.forced(ctx, "chatIdle") ?: p.getInt("chat_idle", 10),
         )
     }
 
@@ -53,7 +54,11 @@ object SettingsStore {
             .putBoolean("notify_join", s.notifyJoin).putBoolean("notify_leave", s.notifyLeave)
             .putBoolean("notify_count", s.notifyCount).putBoolean("notify_server", s.notifyServer)
             .putBoolean("use_24h", s.use24h)
-            .putInt("chat_poll", s.chatPollSec).putInt("chat_idle", s.chatIdleMin).apply()
+            // Keep the phone's own choice underneath an owner-set value, so it comes back if the owner lets go.
+            .apply {
+                if (Cloud.forced(ctx, "chatSpeed") == null) putInt("chat_poll", s.chatPollSec)
+                if (Cloud.forced(ctx, "chatIdle") == null) putInt("chat_idle", s.chatIdleMin)
+            }.apply()
         TimeFmt.use24h.value = s.use24h
     }
 }

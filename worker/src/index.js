@@ -14,6 +14,8 @@
 //   GET    /                         -> plain "running" text, no data
 //   POST   /api/redeem               -> no token: {"code","name"} -> {"key", level, maxServers, ...}. The code then stops working.
 //   GET    /api/me                   -> phone: its level, limits and requests used today
+//   (GET /api/sessions with ?v=<change number the phone has> also returns "access" {level, limits, settings}
+//    once whenever the owner changed something, so changes reach the phone with no extra request.)
 //   PUT    /api/servers              -> phone/owner: {"servers":["host:port", ...]}: this caller's servers
 //   GET    /api/sessions             -> phone/owner: sessions changed since ?cursor=..., plus every session still open
 //                                       (a phone only gets the servers it asked for)
@@ -62,6 +64,22 @@ const LEVELS = ["play", "read", "full"];
 const CHAT_NOT_ALLOWED = "This access code is for playtime only. Ask the owner for chat access.";
 
 const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
+
+/**
+ * Settings the owner can set on a phone, and the values allowed. Anything else is dropped.
+ * sync = minutes between tracker syncs, chatSpeed = seconds between chat checks, chatIdle = minutes (0 = never).
+ */
+const PUSHABLE = { sync: [1, 2, 5, 10, 15], chatSpeed: [1, 2, 3, 5], chatIdle: [0, 5, 10, 30] };
+
+/** Settings JSON to store, or null when the phone chooses everything. */
+export function cleanSettings(raw) {
+  const out = {};
+  for (const [k, allowed] of Object.entries(PUSHABLE)) {
+    const v = raw && raw[k];
+    if (v !== null && v !== undefined && allowed.includes(Number(v))) out[k] = Number(v);
+  }
+  return Object.keys(out).length ? JSON.stringify(out) : null;
+}
 
 /** Whole number in [lo, hi], or the fallback if it isn't a number. */
 export function clampInt(v, lo, hi, fallback) {
@@ -262,6 +280,12 @@ export class Tracker extends DurableObject {
       CREATE TABLE IF NOT EXISTS device_usage (
         device TEXT NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (device, day, kind));
     `);
+    // v5: settings the owner pushes to a phone, and a change number. Any change from the dashboard raises ver;
+    // the phone sends the ver it has with its normal sync and only then gets the new access + settings (no extra calls).
+    const dcols = this.sql.exec("PRAGMA table_info(devices)").toArray().map((c) => c.name);
+    if (!dcols.includes("push")) this.sql.exec("ALTER TABLE devices ADD COLUMN push TEXT");
+    if (!dcols.includes("ver")) this.sql.exec("ALTER TABLE devices ADD COLUMN ver INTEGER NOT NULL DEFAULT 1");
+    if (!dcols.includes("acked")) this.sql.exec("ALTER TABLE devices ADD COLUMN acked INTEGER NOT NULL DEFAULT 0");
     // First start with v4: the servers watched so far are the owner's.
     if (!this.sql.exec("SELECT COUNT(*) AS n FROM device_servers").one().n)
       this.sql.exec("INSERT OR IGNORE INTO device_servers(device, address) SELECT ?, address FROM servers", OWNER);
@@ -322,6 +346,7 @@ export class Tracker extends DurableObject {
     return {
       name: d.name, level: d.level, maxServers: d.max_servers, dailyLimit: d.daily_limit,
       usedToday: used, paused: !!d.paused, chat: d.level !== "play", send: d.level === "full",
+      ver: d.ver || 1, settings: d.push ? JSON.parse(d.push) : {},
     };
   }
 
@@ -346,7 +371,14 @@ export class Tracker extends DurableObject {
         return { error: `This phone can track at most ${d.max_servers} server(s). Turn off history for some.`, status: 400 };
       return this.setServers(args, d.id, true);
     }
-    if (op === "sessions") return this.sessions(args, this.serversOf(d.id), true);
+    if (op === "sessions") {
+      const r = this.sessions(args.cursor, this.serversOf(d.id), true);
+      // Owner changed something since this phone last synced: hand over the new access and settings once.
+      const have = Number(args.ver) || 0;
+      if (have !== (d.ver || 1)) r.access = Tracker.me(d, used);
+      else if (have !== d.acked) this.sql.exec("UPDATE devices SET acked=? WHERE id=?", have, d.id);
+      return r;
+    }
     if (op === "usage") return this.usage(now, true);
     if (op === "chatGet") {
       if (d.level === "play") return { error: CHAT_NOT_ALLOWED, status: 403 };
@@ -406,6 +438,7 @@ export class Tracker extends DurableObject {
         return {
           id: d.id, name: d.name, level: d.level, maxServers: d.max_servers, dailyLimit: d.daily_limit,
           paused: !!d.paused, created: d.created, seen: d.seen, app: d.app,
+          delivered: (d.acked || 0) === (d.ver || 1), // the phone has the latest changes (settings are never sent back)
           servers: servers.filter((s) => s.device === d.id).map((s) => s.address),
           today: sum(today), chatToday: today.chat || 0, syncToday: today.sync || 0,
           week: daily.reduce((a, b) => a + b, 0), days: daily,
@@ -440,6 +473,11 @@ export class Tracker extends DurableObject {
   }
 
   /** Changes one phone: {name, level, maxServers, dailyLimit, paused, resetCount}. Lowering max drops extra servers. */
+  /**
+   * Changes one phone: {name, level, maxServers, dailyLimit, paused, resetCount, settings}.
+   * settings = values the phone must use ({sync, chatSpeed, chatIdle}; null = the phone chooses). The dashboard
+   * never reads them back; the phone gets them with its next sync. Lowering max drops extra servers.
+   */
   editDevice(id, body, now) {
     this.bump(now);
     const d = this.sql.exec("SELECT * FROM devices WHERE id=?", id).toArray()[0];
@@ -449,8 +487,11 @@ export class Tracker extends DurableObject {
     const max = clampInt(body.maxServers, 0, TOTAL_SERVERS, d.max_servers);
     const limit = clampInt(body.dailyLimit, 0, DAILY_LIMIT, d.daily_limit);
     const paused = body.paused !== undefined ? (body.paused ? 1 : 0) : d.paused;
-    this.sql.exec("UPDATE devices SET name=?, level=?, max_servers=?, daily_limit=?, paused=? WHERE id=?",
-      name, level, max, limit, paused, id);
+    const push = body.settings !== undefined ? cleanSettings(body.settings) : d.push;
+    const changed = name !== d.name || level !== d.level || max !== d.max_servers || limit !== d.daily_limit ||
+      paused !== d.paused || push !== d.push;
+    this.sql.exec("UPDATE devices SET name=?, level=?, max_servers=?, daily_limit=?, paused=?, push=?, ver=ver+? WHERE id=?",
+      name, level, max, limit, paused, push, changed ? 1 : 0, id);
     const mine = [...this.serversOf(id)].sort();
     if (mine.length > max) {
       for (const a of mine.slice(max)) this.sql.exec("DELETE FROM device_servers WHERE device=? AND address=?", id, a);
@@ -458,7 +499,7 @@ export class Tracker extends DurableObject {
     }
     if (body.resetCount) {
       const day = dayOf(now);
-      this.sql.exec("DELETE FROM device_usage WHERE device=? AND day=?", id, day);
+      this.sql.exec("DELETE FROM device_usage WHERE day=? AND device=?", day, id);
       for (const k of [...this.devPending.keys()]) if (k.startsWith(`${id}|${day}|`)) this.devPending.delete(k);
     }
     return { ok: true };
@@ -800,7 +841,8 @@ export default {
       const ask = async (op, args) => reply(await stub(env).asDevice(hash, op, args, now, appVersion(req)));
       if (path === "/api/me" && req.method === "GET") return ask("me", null);
       if (addrs) return ask("servers", addrs);
-      if (path === "/api/sessions" && req.method === "GET") return ask("sessions", url.searchParams.get("cursor"));
+      if (path === "/api/sessions" && req.method === "GET")
+        return ask("sessions", { cursor: url.searchParams.get("cursor"), ver: url.searchParams.get("v") });
       if (path === "/api/usage" && req.method === "GET") return ask("usage", null);
       if (path === "/api/chat" && req.method === "GET")
         return ask("chatGet", { after: url.searchParams.get("after"), fast: url.searchParams.get("fast") === "1", every: url.searchParams.get("every") });
