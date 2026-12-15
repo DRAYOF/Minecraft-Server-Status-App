@@ -36,9 +36,13 @@ import java.util.regex.Pattern;
 
 /**
  * Chat bridge: every chat line you see on a multiplayer server is sent to your MC Status tracker
- * (Cloudflare Worker), so the MC Status app can show it. If "allow_send" is true in the config,
- * chat lines and /commands typed in the app are sent in game as you (one every 3 s at most).
- * Nothing else is ever done in game: no movement, no clicking.
+ * (Cloudflare Worker), so the MC Status app can show it. If "allow_send" is true in the config
+ * (and the owner allowed sending in the dashboard), chat lines and /commands typed in the app are
+ * sent in game as you (one every 3 s at most). Nothing else is ever done in game: no movement, no clicking.
+ *
+ * Access: paste your access code (the same one used in the MC Status app) into access_code. The mod swaps
+ * it for its own key (saved as "key"), and the code is cleared. Phone and mod show as one user in the
+ * dashboard, which can pause the user or remove just this mod at any time. No tracker token or password is kept on the PC.
  */
 public final class ChatBridge implements ClientModInitializer {
 	private static final Logger LOG = LoggerFactory.getLogger("mcstatus-chat");
@@ -53,14 +57,21 @@ public final class ChatBridge implements ClientModInitializer {
 	private static final int MAX_QUEUE = 300;            // drop the oldest lines if the tracker is unreachable for long
 	private static final int MAX_BATCH = 50;             // the tracker takes at most 50 lines per call
 	private static final int MAX_TEXT = 1024;
+	private static final long CONFIG_RECHECK_MS = 10_000; // not connected yet: look for a pasted code this often
+	static final String DEFAULT_URL = "https://mc-status-tracker.draydenler.workers.dev";
 
 	/** Settings file: .minecraft/config/mcstatus-chat.json */
 	static final class Config {
 		boolean enabled = true;
 		/** Let the app send chat and /commands as you. Off unless you turn it on here. */
 		boolean allow_send = false;
-		String url = "https://your-tracker.workers.dev";
-		String token = "paste the same token as in the app's Playtime tracker settings";
+		String url = DEFAULT_URL;
+		/** Paste your access code here (the same one as in the app; it works once in each). Cleared once used. */
+		String access_code = "";
+		/** Filled in by the mod after it used the code. Don't share it. Delete it to join with a new code. */
+		String key = "";
+		/** Old setup (tracker token). Only used if there is no key; removed once a code is used. */
+		String token = null;
 	}
 
 	private record Line(long t, String from, String text) {}
@@ -83,6 +94,7 @@ public final class ChatBridge implements ClientModInitializer {
 		@Override protected boolean removeEldestEntry(java.util.Map.Entry<Long, Boolean> e) { return size() > 200; }
 	});
 	private boolean warned;
+	private long lastConfigCheck;
 
 	@Override
 	public void onInitializeClient() {
@@ -91,6 +103,8 @@ public final class ChatBridge implements ClientModInitializer {
 			LOG.info("MC Status chat bridge is turned off in config/mcstatus-chat.json");
 			return;
 		}
+		if (blank(config.key) && blank(config.access_code) && blank(config.token))
+			LOG.info("MC Status chat bridge: paste an access code from the dashboard into config/mcstatus-chat.json (access_code)");
 
 		ClientPlayConnectionEvents.JOIN.register((listener, sender, client) -> {
 			ServerData data = client.getCurrentServer();
@@ -117,7 +131,7 @@ public final class ChatBridge implements ClientModInitializer {
 		});
 		loop.scheduleWithFixedDelay(this::tick, TICK_MS, TICK_MS, TimeUnit.MILLISECONDS);
 		LOG.info("MC Status chat bridge on ({}), sending to {}",
-			config.allow_send ? "app can send chat and commands" : "read-only", config.url);
+			config.allow_send ? "app can send chat and commands" : "read-only", stripSlash(config.url));
 	}
 
 	private void add(Component message, GameProfile sender) {
@@ -132,6 +146,7 @@ public final class ChatBridge implements ClientModInitializer {
 	/** Runs every 2 s on a background thread, never on the game thread. */
 	private void tick() {
 		try {
+			if (!connected()) return;
 			boolean left = leftServer;
 			String sv = server;
 			long now = System.currentTimeMillis();
@@ -176,13 +191,21 @@ public final class ChatBridge implements ClientModInitializer {
 
 			HttpRequest req = HttpRequest.newBuilder(URI.create(stripSlash(config.url) + "/api/chat"))
 				.timeout(Duration.ofSeconds(15))
-				.header("Authorization", "Bearer " + config.token)
+				.header("Authorization", "Bearer " + credential())
 				.header("Content-Type", "application/json")
 				.POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8))
 				.build();
 			HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString());
+			if (res.statusCode() == 401 && !blank(config.key)) {
+				// Access removed in the dashboard: stop, and forget the key so a new code can be pasted.
+				config.key = "";
+				lastConfigCheck = System.currentTimeMillis();
+				saveConfig(config);
+				LOG.warn("MC Status chat bridge: the owner removed this PC's access. Paste a new code into config/mcstatus-chat.json (no restart needed).");
+				return;
+			}
 			if (res.statusCode() / 100 != 2) {
-				warnOnce("tracker answered " + res.statusCode() + ": " + res.body());
+				warnOnce("tracker answered " + res.statusCode() + ": " + errorOf(res.body()));
 				return;
 			}
 			for (int i = 0; i < batch.size(); i++) {      // remove only what was delivered
@@ -200,6 +223,70 @@ public final class ChatBridge implements ClientModInitializer {
 			warnOnce(e.toString());
 		}
 	}
+
+	/** The key (or the old token). If there is neither, swaps a pasted access code for a key first. */
+	private boolean connected() throws IOException, InterruptedException {
+		if (!blank(config.key)) return true;
+		long now = System.currentTimeMillis();
+		if (now - lastConfigCheck < CONFIG_RECHECK_MS) return !blank(config.token);
+		lastConfigCheck = now;
+		Config fresh = readConfig();                 // pick up a code pasted while the game is running
+		if (fresh != null) {
+			config.access_code = fresh.access_code;
+			config.key = fresh.key;
+			if (!blank(fresh.url)) config.url = fresh.url;
+			config.allow_send = fresh.allow_send;
+		}
+		if (!blank(config.key)) return true;
+		if (blank(config.access_code)) return !blank(config.token);
+		return redeem();
+	}
+
+	private String credential() { return !blank(config.key) ? config.key : config.token; }
+
+	/** Swaps the one-time access code for this PC's own key, saves the key and clears the code (and old token). */
+	private boolean redeem() throws IOException, InterruptedException {
+		JsonObject body = new JsonObject();
+		body.addProperty("code", config.access_code.strip());
+		body.addProperty("client", "mod");
+		String version = FabricLoader.getInstance().getModContainer("mcstatus-chat")
+			.map(m -> m.getMetadata().getVersion().getFriendlyString()).orElse("");
+		HttpRequest req = HttpRequest.newBuilder(URI.create(stripSlash(config.url) + "/api/redeem"))
+			.timeout(Duration.ofSeconds(15))
+			.header("Content-Type", "application/json")
+			.header("X-App-Version", ("mod " + version).strip())
+			.POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8))
+			.build();
+		HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString());
+		JsonObject r = null;
+		try { r = GSON.fromJson(res.body(), JsonObject.class); } catch (RuntimeException ignored) { }
+		if (res.statusCode() / 100 == 2 && r != null && r.has("key") && r.get("key").getAsString().startsWith("dk_")) {
+			config.key = r.get("key").getAsString();
+			config.access_code = "";
+			config.token = null;
+			saveConfig(config);
+			warned = false;
+			LOG.info("MC Status chat bridge: access code accepted ({}). This PC now has its own key.",
+				r.has("send") && r.get("send").getAsBoolean() ? "can read and send" : "chat only, no sending");
+			return true;
+		}
+		if (res.statusCode() == 403) {                 // bad, used or expired code: don't keep trying it
+			config.access_code = "";
+			saveConfig(config);
+		}
+		warnOnce("the access code didn't work: " + errorOf(res.body()));
+		return !blank(config.token);
+	}
+
+	private static String errorOf(String body) {
+		try {
+			JsonObject r = GSON.fromJson(body, JsonObject.class);
+			if (r != null && r.has("error")) return r.get("error").getAsString();
+		} catch (RuntimeException ignored) { }
+		return body == null ? "" : body.length() > 200 ? body.substring(0, 200) : body;
+	}
+
+	private static boolean blank(String s) { return s == null || s.isBlank(); }
 
 	/** Sends at most one app message per tick (so at most one every 3 s), on the game thread. */
 	private void handleOutbox(String responseBody, String sv) {
@@ -267,18 +354,47 @@ public final class ChatBridge implements ClientModInitializer {
 		return s;
 	}
 
+	private static Path configFile() {
+		return FabricLoader.getInstance().getConfigDir().resolve("mcstatus-chat.json");
+	}
+
+	/** The config file as it is now, or null if missing or unreadable. */
+	private static Config readConfig() {
+		try {
+			Path file = configFile();
+			return Files.exists(file) ? GSON.fromJson(Files.readString(file), Config.class) : null;
+		} catch (IOException | RuntimeException e) {
+			return null;
+		}
+	}
+
+	private static void saveConfig(Config c) {
+		try {
+			Path file = configFile();
+			Files.createDirectories(file.getParent());
+			Files.writeString(file, GSON.toJson(c));
+		} catch (IOException | RuntimeException e) {
+			LOG.warn("Couldn't save config/mcstatus-chat.json: {}", e.toString());
+		}
+	}
+
 	private static Config loadConfig() {
-		Path file = FabricLoader.getInstance().getConfigDir().resolve("mcstatus-chat.json");
+		Path file = configFile();
 		try {
 			if (Files.exists(file)) {
 				Config c = GSON.fromJson(Files.readString(file), Config.class);
-				if (c != null) return c;
+				if (c != null) {
+					if (blank(c.url)) c.url = DEFAULT_URL;
+					if (c.access_code == null) c.access_code = "";
+					if (c.key == null) c.key = "";
+					if (!blank(c.token) && c.token.startsWith("paste ")) c.token = null; // old placeholder text
+					saveConfig(c);  // adds the new access_code field to older files
+					return c;
+				}
 			}
 			Config c = new Config();
-			c.enabled = false;  // off until you fill in url and token
-			Files.createDirectories(file.getParent());
-			Files.writeString(file, GSON.toJson(c));
-			LOG.info("Created {}. Fill in url and token, set enabled to true, then restart Minecraft.", file);
+			saveConfig(c);
+			LOG.info("Created {}. Paste an access code from the dashboard into access_code.", file);
 			return c;
 		} catch (IOException | RuntimeException e) {
 			LOG.warn("Couldn't read {}: {}", file, e.toString());
