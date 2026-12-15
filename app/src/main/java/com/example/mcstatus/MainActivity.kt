@@ -295,8 +295,9 @@ fun App() {
     LaunchedEffect(fg, selectedId) {
         if (!fg) return@LaunchedEffect
         while (true) {
-            if (withContext(Dispatchers.IO) { Cloud.syncIfDue(ctx, 60_000L) }) histTick++
-            delay(120_000L)
+            val every = Cloud.syncEveryMs(ctx)
+            if (withContext(Dispatchers.IO) { Cloud.syncIfDue(ctx, every - 5_000L) }) histTick++
+            delay(every)
         }
     }
 
@@ -696,6 +697,8 @@ fun SettingsScreen(onBack: () -> Unit) {
     // Cloudflare-only options (Game chat, Cloud only in Battery Saver) show only once the tracker has synced.
     var cloudOn by remember { mutableStateOf(Cloud.synced(ctx)) }
     var confirmDisconnect by remember { mutableStateOf(false) }
+    var showCredits by remember { mutableStateOf(false) }
+    if (showCredits) { CreditsScreen { showCredits = false }; return }
     fun ignoring() = (ctx.getSystemService(Context.POWER_SERVICE) as PowerManager)
         .isIgnoringBatteryOptimizations(ctx.packageName)
     var unrestricted by remember { mutableStateOf(ignoring()) }
@@ -808,7 +811,7 @@ fun SettingsScreen(onBack: () -> Unit) {
         Panel {
             Text("Colour", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(Gap.Block))
-            AccentPicker()
+            AccentPicker { showCredits = true }
         }
 
         Panel {
@@ -822,17 +825,19 @@ fun SettingsScreen(onBack: () -> Unit) {
         if (cloudOn && Cloud.chatAllowed(ctx)) Panel {
             Text("Game chat", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(Gap.Block))
-            Text("Speed")
+            val speedSet = Cloud.forced(ctx, "chatSpeed") != null
+            val idleSet = Cloud.forced(ctx, "chatIdle") != null
+            OwnerLabel("Speed", speedSet)
             Spacer(Modifier.height(Gap.Item))
-            ChoiceRow(listOf(1 to "1s", 2 to "2s", 3 to "3s", 5 to "5s"), cfg.chatPollSec) {
+            ChoiceRow(listOf(1 to "1s", 2 to "2s", 3 to "3s", 5 to "5s"), cfg.chatPollSec, locked = speedSet) {
                 set(cfg.copy(chatPollSec = it))
             }
             Text(chatSpeedNote(cfg.chatPollSec), Modifier.padding(top = Gap.Item),
                 style = MaterialTheme.typography.bodySmall, color = Dim)
             Spacer(Modifier.height(Gap.Block))
-            Text("Slow down after")
+            OwnerLabel("Slow down after", idleSet)
             Spacer(Modifier.height(Gap.Item))
-            ChoiceRow(listOf(5 to "5m", 10 to "10m", 30 to "30m", 0 to "Never"), cfg.chatIdleMin) {
+            ChoiceRow(listOf(5 to "5m", 10 to "10m", 30 to "30m", 0 to "Never"), cfg.chatIdleMin, locked = idleSet) {
                 set(cfg.copy(chatIdleMin = it))
             }
         }
@@ -887,13 +892,6 @@ fun SettingsScreen(onBack: () -> Unit) {
             fun refresh() {
                 joined = Cloud.enabled(ctx); access = Cloud.access(ctx); cStatus = Cloud.status(ctx); cloudOn = Cloud.synced(ctx)
             }
-            // Level and limits can change in the owner's dashboard: refresh when Settings opens.
-            LaunchedEffect(Unit) {
-                if (Cloud.enabled(ctx)) {
-                    withContext(Dispatchers.IO) { runCatching { Cloud.refreshAccess(ctx) } }
-                    refresh()
-                }
-            }
             if (!joined) {
                 OutlinedTextField(
                     code, { v -> code = v.uppercase().filter { it.isLetterOrDigit() || it == '-' || it == ' ' }.take(20); cError = null },
@@ -939,6 +937,12 @@ fun SettingsScreen(onBack: () -> Unit) {
                         Text("Servers", Modifier.weight(1f))
                         Text("$used of ${a.maxServers}", color = Dim)
                     }
+                    Cloud.forced(ctx, "sync")?.let { m ->
+                        Row(Modifier.fillMaxWidth().height(Gap.Row), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Sync every", Modifier.weight(1f).padding(end = Gap.Block))
+                            Text("$m min · set by owner", color = Dim)
+                        }
+                    }
                 }
                 Spacer(Modifier.height(Gap.Item))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Gap.Item)) {
@@ -946,7 +950,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                         onClick = {
                             cBusy = true
                             scope.launch {
-                                withContext(Dispatchers.IO) { runCatching { Cloud.refreshAccess(ctx); Cloud.sync(ctx) } }
+                                withContext(Dispatchers.IO) { runCatching { Cloud.sync(ctx) } }
                                 refresh()
                                 cBusy = false
                             }
@@ -1115,16 +1119,16 @@ private fun UsageBody(u: CloudUsage, pct: Int) {
 
 /** Five preset accent colours as round swatches; the chosen one has a white ring. */
 @Composable
-fun AccentPicker() {
+fun AccentPicker(onSecret: () -> Unit = {}) {
     val ctx = LocalContext.current
-    val sel = Accent.index.intValue
+    val sel = if (Accent.custom.value != null) -1 else Accent.index.intValue // credits colour: no preset ringed
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
         Accent.presets.forEachIndexed { i, (name, c) ->
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Box(
                     Modifier.size(44.dp).clip(RoundedCornerShape(22.dp))
                         .border(2.dp, if (i == sel) White else Color.Transparent, RoundedCornerShape(22.dp))
-                        .clickable { Accent.set(ctx, i) }
+                        .clickable { Accent.set(ctx, i); if (Credits.tap(i)) onSecret() }
                         .padding(5.dp).background(c, RoundedCornerShape(17.dp))
                 )
                 Text(name, Modifier.padding(top = Gap.Line), fontSize = 11.sp, color = if (i == sel) White else Dim)
@@ -1134,16 +1138,26 @@ fun AccentPicker() {
 }
 
 @Composable
-fun ChoiceRow(options: List<Pair<Int, String>>, selected: Int, onPick: (Int) -> Unit) {
+fun ChoiceRow(options: List<Pair<Int, String>>, selected: Int, locked: Boolean = false, onPick: (Int) -> Unit) {
+    // locked: the tracker's owner set this value; the phone can't change it.
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Gap.Item)) {
         options.forEach { (value, label) ->
             val m = Modifier.weight(1f)
             if (selected == value) {
-                Button(onClick = { onPick(value) }, modifier = m, contentPadding = PaddingValues(0.dp)) { Text(label) }
+                Button(onClick = { if (!locked) onPick(value) }, modifier = m, contentPadding = PaddingValues(0.dp)) { Text(label) }
             } else {
                 OutlinedButton(onClick = { onPick(value) }, modifier = m, contentPadding = PaddingValues(0.dp),
-                    border = BorderStroke(1.dp, LineColor)) { Text(label) }
+                    enabled = !locked, border = BorderStroke(1.dp, LineColor)) { Text(label) }
             }
         }
+    }
+}
+
+/** A setting's label, with "Set by owner" on the right when the tracker's owner chose it for this phone. */
+@Composable
+fun OwnerLabel(label: String, set: Boolean) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f).padding(end = Gap.Block))
+        if (set) Text("Set by owner", style = MaterialTheme.typography.bodySmall, color = Dim)
     }
 }

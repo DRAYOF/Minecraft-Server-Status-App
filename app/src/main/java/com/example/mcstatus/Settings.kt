@@ -40,7 +40,8 @@ object SettingsStore {
             p.getBoolean("notify_join", true), p.getBoolean("notify_leave", true),
             p.getBoolean("notify_count", true), p.getBoolean("notify_server", true),
             p.getBoolean("use_24h", true),
-            p.getInt("chat_poll", 1), p.getInt("chat_idle", 10),
+            // The tracker's owner can set these for this phone from the dashboard; theirs wins.
+            Cloud.forced(ctx, "chatSpeed") ?: p.getInt("chat_poll", 1), Cloud.forced(ctx, "chatIdle") ?: p.getInt("chat_idle", 10),
         )
     }
 
@@ -53,7 +54,11 @@ object SettingsStore {
             .putBoolean("notify_join", s.notifyJoin).putBoolean("notify_leave", s.notifyLeave)
             .putBoolean("notify_count", s.notifyCount).putBoolean("notify_server", s.notifyServer)
             .putBoolean("use_24h", s.use24h)
-            .putInt("chat_poll", s.chatPollSec).putInt("chat_idle", s.chatIdleMin).apply()
+            // Keep the phone's own choice underneath an owner-set value, so it comes back if the owner lets go.
+            .apply {
+                if (Cloud.forced(ctx, "chatSpeed") == null) putInt("chat_poll", s.chatPollSec)
+                if (Cloud.forced(ctx, "chatIdle") == null) putInt("chat_idle", s.chatIdleMin)
+            }.apply()
         TimeFmt.use24h.value = s.use24h
     }
 }
@@ -117,14 +122,26 @@ object Accent {
         "Purple" to Color(0xFFB388FF),
     )
     val index = mutableIntStateOf(0)
+    /** A colour picked on the hidden credits page (ARGB), or null to use the preset. */
+    val custom = mutableStateOf<Long?>(null)
 
-    val color: Color get() = presets[index.intValue.coerceIn(0, presets.lastIndex)].second
+    val color: Color get() = custom.value?.let { Color(it) } ?: presets[index.intValue.coerceIn(0, presets.lastIndex)].second
     /** The accent a few shades darker, for warnings. */
     val warning: Color get() = lerp(color, Color.Black, 0.35f)
 
-    fun init(ctx: Context) { index.intValue = ctx.getSharedPreferences("mc", 0).getInt("accent", 0) }
+    fun init(ctx: Context) {
+        val p = ctx.getSharedPreferences("mc", 0)
+        index.intValue = p.getInt("accent", 0)
+        custom.value = if (p.contains("accent_hex")) p.getLong("accent_hex", 0L) else null
+    }
     fun set(ctx: Context, i: Int) {
         index.intValue = i
-        ctx.getSharedPreferences("mc", 0).edit().putInt("accent", i).apply()
+        custom.value = null
+        ctx.getSharedPreferences("mc", 0).edit().putInt("accent", i).remove("accent_hex").apply()
+    }
+    /** Uses a credits-page colour as the accent until a preset is picked again. */
+    fun setCustom(ctx: Context, argb: Long) {
+        custom.value = argb
+        ctx.getSharedPreferences("mc", 0).edit().putLong("accent_hex", argb).apply()
     }
 }

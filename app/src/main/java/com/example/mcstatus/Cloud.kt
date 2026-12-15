@@ -34,8 +34,8 @@ object Cloud {
     /** The tracker built into the app. Not a secret: every call needs this phone's own access key. */
     const val URL = "https://mc-status-tracker.draydenler.workers.dev"
     private const val KEY = "access_key"
+    private const val PAUSED_MSG = "The owner paused this phone's access." // same text as the Worker
     @Volatile private var lastTry = 0L
-    @Volatile private var lastMe = 0L
 
     /** Same key the Worker uses for a server: lower-case host and port, e.g. "play.example.com:25565". */
     fun key(address: String): String {
@@ -65,12 +65,28 @@ object Cloud {
     fun chatAllowed(ctx: Context) = synced(ctx) && access(ctx)?.chat == true
     fun sendAllowed(ctx: Context) = synced(ctx) && access(ctx)?.send == true
 
+    /**
+     * Access and owner-set settings. They arrive with redeem, and then only with a normal sync when the owner
+     * changed something in the dashboard (the phone sends the change number it has; no extra requests).
+     */
     private fun saveAccess(ctx: Context, r: JSONObject) {
         cloud(ctx).edit().putString("name", r.optString("name")).putString("level", r.optString("level", "play"))
             .putInt("max", r.optInt("maxServers", 2)).putInt("limit", r.optInt("dailyLimit", 0))
-            .putInt("used", r.optInt("usedToday", 0)).putBoolean("paused", r.optBoolean("paused")).apply()
-        lastMe = System.currentTimeMillis()
+            .putInt("used", r.optInt("usedToday", 0)).putBoolean("paused", r.optBoolean("paused"))
+            .putInt("ver", r.optInt("ver", 0))
+            .putString("forced", (r.optJSONObject("settings") ?: JSONObject()).toString())
+            .apply { r.optJSONArray("credits")?.let { putString("credits", it.toString()) } }.apply()
     }
+
+    /** A setting the owner set for this phone (sync, chatSpeed, chatIdle), or null if the phone chooses. */
+    fun forced(ctx: Context, name: String): Int? {
+        // No key check here (that needs the Keystore): disconnecting clears these prefs anyway.
+        val o = runCatching { JSONObject(cloud(ctx).getString("forced", "{}") ?: "{}") }.getOrNull() ?: return null
+        return if (o.has(name)) o.optInt(name) else null
+    }
+
+    /** How often the open app syncs with the tracker: the owner's choice, else every 2 minutes. */
+    fun syncEveryMs(ctx: Context): Long = (forced(ctx, "sync")?.times(60_000L)) ?: 120_000L
 
     /**
      * One-time cleanup: older versions kept a tracker address and token in the "mc" prefs (and so in
@@ -103,13 +119,6 @@ object Cloud {
         cloud(ctx).edit().clear().putString("status", "Disconnected.").apply()
     }
 
-    /** Refreshes what this phone may do (level, max servers, limits). Throws. */
-    fun refreshAccess(ctx: Context): Access? {
-        if (!enabled(ctx)) return null
-        saveAccess(ctx, JSONObject(call("GET", "$URL/api/me", token(ctx), null)))
-        return access(ctx)
-    }
-
     /** Today's Cloudflare usage, or null if the tracker can't be reached. */
     fun usage(ctx: Context): CloudUsage? = runCatching {
         val r = JSONObject(call("GET", "${url(ctx)}/api/usage", token(ctx), null))
@@ -134,9 +143,6 @@ object Cloud {
             val base = url(ctx)
             val token = token(ctx)
             require(token.startsWith("dk_")) { "Type an access code first." }
-            // What this phone may do can change in the owner's dashboard: refresh it every 10 minutes.
-            if (System.currentTimeMillis() - lastMe > 10 * 60_000L) saveAccess(ctx, JSONObject(call("GET", "$base/api/me", token, null)))
-            access(ctx)?.let { require(!it.paused) { "The owner paused this phone's access." } }
             // Servers with "Record history" on are the ones the tracker watches.
             val watch = ServerStore.load(ctx).filter { it.record }.map { key(it.address) }.distinct()
             val max = maxServers(ctx)
@@ -149,7 +155,10 @@ object Cloud {
             var pages = 0
             do {
                 val cursor = Sessions.cloudCursor(ctx, base)
-                val r = JSONObject(call("GET", "$base/api/sessions?cursor=" + URLEncoder.encode(cursor, "UTF-8"), token, null))
+                val ver = cloud(ctx).getInt("ver", 0)
+                val r = JSONObject(call("GET", "$base/api/sessions?cursor=" + URLEncoder.encode(cursor, "UTF-8") + "&v=$ver", token, null))
+                // The owner changed this phone's access or settings: apply them now.
+                r.optJSONObject("access")?.let { saveAccess(ctx, it) }
                 val rows = r.optJSONArray("sessions") ?: JSONArray()
                 val sv = r.optJSONArray("servers") ?: JSONArray()
                 if (Sessions.storeCloud(ctx, base, rows, r.optString("cursor", cursor), sv, r.optLong("now", System.currentTimeMillis()))) changed = true
@@ -170,6 +179,7 @@ object Cloud {
         } catch (e: Exception) {
             // The owner revoked this phone: forget the key so the code box shows again.
             if (e is AccessGone) disconnect(ctx)
+            if (e.message == PAUSED_MSG) cloud(ctx).edit().putBoolean("paused", true).apply()
             setStatus(ctx, "Sync failed: " + explain(e))
             throw e
         }
