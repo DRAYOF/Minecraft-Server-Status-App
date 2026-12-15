@@ -87,7 +87,7 @@ class MonthStats(val monthStart: Long, val weeks: List<MonthWeek>, val totalMs: 
 class PlayLog(
     private val daily: Map<Long, Long>,      // local midnight -> ms played that day
     private val dailyCount: Map<Long, Int>,  // local midnight -> sessions started that day
-    private val spans: List<PlaySession>,
+    val spans: List<PlaySession>,             // every play session, earliest first
     private val firstStart: Long,
     private val now: Long,
 ) {
