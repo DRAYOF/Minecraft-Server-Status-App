@@ -621,27 +621,36 @@ fun LazyListScope.historyItems(
     item {
         Panel {
             val dim = MaterialTheme.colorScheme.onSurfaceVariant
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("Player history", style = MaterialTheme.typography.titleMedium)
-                    val since = hist?.since
-                    Text(
-                        (if (!recording) "Recording is off. " else "") +
-                            if (since != null && hist != null)
-                                "Since ${fmtDay(since)} · ${hist.members.size} members · ${hist.sessionCount} sessions" +
-                                    (if (onlineCount > 0) " · $onlineCount online now" else "")
-                            else if (recording) "No players seen yet"
-                            else "",
-                        style = MaterialTheme.typography.bodySmall, color = dim,
-                    )
-                    // Everything is stored on this phone; show how much room it takes.
-                    if (storageBytes != null) Text(
-                        "Storage " + android.text.format.Formatter.formatShortFileSize(LocalContext.current, storageBytes),
-                        Modifier.padding(top = Gap.Line), style = MaterialTheme.typography.bodySmall, color = dim,
-                    )
-                }
+            // Title and switch share one row; the details sit underneath at full width, so no
+            // text can ever run into the switch, however long the numbers get.
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Player history", Modifier.weight(1f).padding(end = Gap.Block),
+                    style = MaterialTheme.typography.titleMedium,
+                )
                 Switch(checked = recording, onCheckedChange = onRecord)
             }
+            val since = hist?.since
+            val small = MaterialTheme.typography.bodySmall
+            // One fact per line, evenly spaced.
+            val lines = buildList {
+                if (!recording) add("Recording is off")
+                if (since != null && hist != null) {
+                    add("Since ${fmtDay(since)}")
+                    add("${hist.members.size} members · ${hist.sessionCount} sessions")
+                } else if (recording) add("No players seen yet")
+                // Everything is stored on this phone; show how much room it takes.
+                if (storageBytes != null)
+                    add("Storage " + android.text.format.Formatter.formatShortFileSize(LocalContext.current, storageBytes))
+            }
+            if (lines.isNotEmpty() || onlineCount > 0) Spacer(Modifier.height(Gap.Item))
+            lines.forEachIndexed { i, line ->
+                Text(line, Modifier.padding(top = if (i == 0) 0.dp else Gap.Line), style = small, color = dim)
+            }
+            if (onlineCount > 0) Text(
+                "$onlineCount online now",
+                Modifier.padding(top = if (lines.isEmpty()) 0.dp else Gap.Line), style = small, color = OnlineGreen,
+            )
             if (recording && status != null && !status.fullPlayerList && status.online > status.players.size) {
                 Spacer(Modifier.height(Gap.Block))
                 Text(
@@ -678,7 +687,9 @@ fun LazyListScope.historyItems(
  */
 fun isOnlineNow(m: MemberStats, live: UiState?): Boolean = when (live) {
     null -> m.online
-    is UiState.Err -> false // server not answering: nobody is shown as online
+    // The phone can't reach the server (often just a weak signal): ask Cloudflare instead.
+    // Without the tracker, nobody is shown as online.
+    is UiState.Err -> m.cloudOnline ?: false
     is UiState.Ok -> {
         val s = live.s
         when {

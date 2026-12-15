@@ -15,6 +15,7 @@ data class ServerStatus(
     val latencyMs: Long?,
     val favicon: String?,
     val extras: Map<String, String>,
+    val queryWorks: Boolean = false, // the full-list query has answered before, so a miss is just a lost packet
 )
 
 object McPing {
@@ -84,8 +85,7 @@ object McPing {
 
             val players = j.optJSONObject("players")
             val sample = players?.optJSONArray("sample")
-            val names = if (sample == null) emptyList()
-            else (0 until sample.length()).map { sample.getJSONObject(it).optString("name") }
+            val names = realNames(sample)
             val ver = j.optJSONObject("version")
 
             val latency = if (!measureLatency) null else try {
@@ -112,43 +112,111 @@ object McPing {
         }
     }
 
+    /**
+     * Names in the status sample that look like real players. Servers often put text, ads or
+     * "and 12 more" lines there. Same rules as the Cloudflare tracker, so both see the same names.
+     */
+    internal fun realNames(sample: org.json.JSONArray?): List<String> {
+        if (sample == null) return emptyList()
+        val out = LinkedHashSet<String>()
+        for (i in 0 until sample.length()) {
+            val p = sample.optJSONObject(i) ?: continue
+            val name = p.optString("name")
+            val id = p.optString("id")
+            if (name.isEmpty() || name.length > 32 || name.any { it.isWhitespace() || it == '§' }) continue
+            if (id == "00000000-0000-0000-0000-000000000000") continue // fake entry
+            if (name.equals("Anonymous Player", ignoreCase = true)) continue // hidden by the player's settings
+            out.add(name)
+        }
+        return out.toList()
+    }
+
     fun fetch(host: String, port: Int, tryQuery: Boolean = true, withPing: Boolean = true): ServerStatus {
         val base = ping(host, port, withPing)
         if (!tryQuery) return base
-        val q = queryFull(host, port) ?: return base
-        val (stats, names) = q
+        // A server that has never answered the query is only retried once a minute (each try can
+        // take a few seconds). One that answered before is always retried: a miss there is
+        // usually just a lost packet.
+        val k = "${host.lowercase()}:$port"
+        val now = System.currentTimeMillis()
+        val last = queryState[k]
+        if (last != null && !last.everOk && now - last.at < 60_000L) return base
+        val q = queryFull(host, port)
+        val everOk = (last?.everOk ?: false) || q != null
+        queryState[k] = QueryState(now, everOk)
+        if (q == null) return base.copy(queryWorks = everOk)
+        // The full list is only trusted when it accounts for everyone the server says is online.
+        // A list that came back short (lost or cut packet) would make players look like they left.
+        val count = q.stats["numplayers"]?.toIntOrNull() ?: q.names.size
+        if (q.names.size < count || q.names.size < minOf(base.online, count)) return base.copy(queryWorks = true)
         return base.copy(
-            players = if (names.isNotEmpty() || base.online == 0) names else base.players,
+            queryWorks = true,
+            players = q.names,
             fullPlayerList = true,
-            extras = stats.filterKeys { it in setOf("map", "gametype", "plugins") }
+            extras = q.stats.filterKeys { it in setOf("map", "gametype", "plugins") }
                 .filterValues { it.isNotBlank() },
         )
     }
 
-    /** GameSpy4 query (needs enable-query=true on the server). */
-    private fun queryFull(host: String, port: Int): Pair<Map<String, String>, List<String>>? = try {
+    private class QueryState(val at: Long, val everOk: Boolean)
+    private val queryState = java.util.concurrent.ConcurrentHashMap<String, QueryState>()
+
+    private class Query(val stats: Map<String, String>, val names: List<String>)
+
+    private val QUERY_MAGIC = byteArrayOf(0xFE.toByte(), 0xFD.toByte())
+    private const val QUERY_TRIES = 3
+    private const val QUERY_TIMEOUT_MS = 1500
+
+    /**
+     * GameSpy4 full query (needs enable-query=true on the server). It runs over UDP, which simply
+     * drops packets on a weak connection, so each step is retried a few times and every reply is
+     * checked (type, session id, layout) before it is believed. Returns null if it never worked.
+     */
+    private fun queryFull(host: String, port: Int): Query? = try {
         DatagramSocket().use { ds ->
-            ds.soTimeout = 2000
+            ds.soTimeout = QUERY_TIMEOUT_MS
             val addr = InetAddress.getByName(host)
-            fun tx(b: ByteArray) = ds.send(DatagramPacket(b, b.size, addr, port))
-            fun rx(): ByteArray {
-                val p = DatagramPacket(ByteArray(16384), 16384)
-                ds.receive(p); return p.data.copyOf(p.length)
+            // A fresh session id each time, so a late reply from an earlier attempt is ignored.
+            val sidInt = (System.nanoTime().toInt() and 0x0F0F0F0F)
+            val sid = byteArrayOf((sidInt shr 24).toByte(), (sidInt shr 16).toByte(), (sidInt shr 8).toByte(), sidInt.toByte())
+
+            /** Sends [req] and waits for a reply of [type] with our session id, retrying lost packets. */
+            fun exchange(req: ByteArray, type: Int): ByteArray? {
+                repeat(QUERY_TRIES) {
+                    ds.send(DatagramPacket(req, req.size, addr, port))
+                    val deadline = System.currentTimeMillis() + QUERY_TIMEOUT_MS
+                    while (System.currentTimeMillis() < deadline) {
+                        val p = DatagramPacket(ByteArray(16384), 16384)
+                        try { ds.receive(p) } catch (e: SocketTimeoutException) { break }
+                        val b = p.data.copyOf(p.length)
+                        if (b.size >= 5 && b[0].toInt() == type && b.copyOfRange(1, 5).contentEquals(sid)) return b
+                        // Anything else is stray or stale: keep listening.
+                    }
+                }
+                return null
             }
-            val sid = byteArrayOf(0, 0, 0, 1)
-            val hdr = byteArrayOf(0xFE.toByte(), 0xFD.toByte())
-            tx(hdr + byteArrayOf(9) + sid)
-            val hsResp = rx()
-            val token = String(hsResp, 5, hsResp.size - 6, Charsets.ISO_8859_1).trim().toInt()
+
+            val hs = exchange(QUERY_MAGIC + byteArrayOf(9) + sid, 9) ?: return null
+            val token = String(hs, 5, hs.size - 5, Charsets.ISO_8859_1).trim('\u0000', ' ').toIntOrNull() ?: return null
             val tb = byteArrayOf((token shr 24).toByte(), (token shr 16).toByte(), (token shr 8).toByte(), token.toByte())
-            tx(hdr + byteArrayOf(0) + sid + tb + byteArrayOf(0, 0, 0, 0))
-            val r = rx()
-            val parts = String(r, 16, r.size - 16, Charsets.UTF_8).split('\u0000')
-            val stats = LinkedHashMap<String, String>()
-            var i = 0
-            while (i + 1 < parts.size && parts[i].isNotEmpty()) { stats[parts[i]] = parts[i + 1]; i += 2 }
-            i += 3 // terminator, "\u0001player_", blank
-            Pair(stats, parts.drop(i).filter { it.isNotEmpty() })
+            val r = exchange(QUERY_MAGIC + byteArrayOf(0) + sid + tb + byteArrayOf(0, 0, 0, 0), 0) ?: return null
+            parseFull(r)
         }
     } catch (e: Exception) { null }
+
+    /** Reads a full-stat reply: key/value pairs, then the player section. Null if the layout is wrong. */
+    private fun parseFull(r: ByteArray): Query? {
+        if (r.size < 16) return null
+        val body = String(r, 16, r.size - 16, Charsets.UTF_8) // 5-byte header + 11 bytes of padding
+        val marker = "\u0001player_\u0000\u0000"
+        val at = body.indexOf(marker)
+        if (at < 0) return null // cut short: the player section is missing
+        val kv = body.substring(0, at).split('\u0000')
+        val stats = LinkedHashMap<String, String>()
+        var i = 0
+        while (i + 1 < kv.size && kv[i].isNotEmpty()) { stats[kv[i]] = kv[i + 1]; i += 2 }
+        if ("numplayers" !in stats) return null
+        val names = body.substring(at + marker.length).split('\u0000').filter { it.isNotEmpty() }.distinct()
+        return Query(stats, names)
+    }
 }

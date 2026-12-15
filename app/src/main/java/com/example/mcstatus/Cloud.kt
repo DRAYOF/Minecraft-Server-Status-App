@@ -81,8 +81,8 @@ object Cloud {
                 val cursor = Sessions.cloudCursor(ctx, base)
                 val r = JSONObject(call("GET", "$base/api/sessions?cursor=" + URLEncoder.encode(cursor, "UTF-8"), token, null))
                 val rows = r.optJSONArray("sessions") ?: JSONArray()
-                if (Sessions.storeCloud(ctx, base, rows, r.optString("cursor", cursor))) changed = true
                 val sv = r.optJSONArray("servers") ?: JSONArray()
+                if (Sessions.storeCloud(ctx, base, rows, r.optString("cursor", cursor), sv, r.optLong("now", System.currentTimeMillis()))) changed = true
                 notes = (0 until sv.length()).mapNotNull { i ->
                     val s = sv.getJSONObject(i)
                     val a = s.optString("address")

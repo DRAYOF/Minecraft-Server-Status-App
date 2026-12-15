@@ -168,6 +168,7 @@ fun App() {
     val fg by inForeground
     var showSettings by remember { mutableStateOf(false) }
     var showChat by remember { mutableStateOf(false) }
+    var boardFor by remember { mutableStateOf<String?>(null) } // server id whose secret leaderboard is open
     var refreshTick by remember { mutableIntStateOf(0) }
     var refreshing by remember { mutableStateOf(false) }
     var histTick by remember { mutableIntStateOf(0) }
@@ -257,6 +258,7 @@ fun App() {
     // Refresh every server every 10s; the open server also tries the full player list.
     LaunchedEffect(servers.map { Triple(it.id, it.address, it.record) }, selectedId, fg, refreshTick) {
         if (!fg) return@LaunchedEffect // no polling while the app is in the background
+        var hadMiss = false
         while (true) {
             refreshing = true
             coroutineScope {
@@ -276,6 +278,12 @@ fun App() {
                     }
                 }.awaitAll()
             }
+            // A recorded server didn't answer the phone (or just came back after a miss): confirm with
+            // Cloudflare right away instead of trusting the phone's connection.
+            val miss = servers.any { it.record && statuses[it.id] is UiState.Err }
+            if ((miss || hadMiss) && Cloud.synced(ctx) &&
+                withContext(Dispatchers.IO) { Cloud.syncIfDue(ctx, 30_000L) }) histTick++
+            hadMiss = miss
             refreshing = false
             delay(SettingsStore.load(ctx).uiRefreshSec * 1000L)
         }
@@ -300,6 +308,8 @@ fun App() {
             SettingsScreen { showSettings = false }
         } else if (showChat) {
             ChatScreen { showChat = false }
+        } else if (sel != null && boardFor == sel.id) {
+            LeaderboardScreen(sel, histTick) { boardFor = null }
         } else if (sel == null) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("SERVERS", style = MaterialTheme.typography.titleMedium, letterSpacing = 3.sp)
@@ -343,13 +353,15 @@ fun App() {
                 value = withContext(Dispatchers.IO) { Sessions.storageBytes(ctx) }
             }
             var confirmClear by remember { mutableStateOf(false) }
+            var confirmStop by remember(sel.id) { mutableStateOf(false) }
             var mergeBase by remember(sel.id) { mutableStateOf<MemberStats?>(null) }
             var mergeError by remember(sel.id) { mutableStateOf<String?>(null) }
             var splitTarget by remember(sel.id) { mutableStateOf<MemberStats?>(null) }
             var openCard by rememberSaveable(sel.id) { mutableStateOf<String?>(null) } // the one open player card
             val historyBlock: LazyListScope.() -> Unit = {
                 historyItems(
-                    hist, sel.record, st, { on -> setRecord(sel.id, on) }, { confirmClear = true },
+                    // Turning recording on is instant; turning it off asks first, so a misclick can't stop it.
+                    hist, sel.record, st, { on -> if (on) setRecord(sel.id, true) else confirmStop = true }, { confirmClear = true },
                     onMerge = { mergeError = null; mergeBase = it },
                     onSplit = { splitTarget = it },
                     openCard = openCard,
@@ -358,7 +370,7 @@ fun App() {
                 )
             }
             when (st) {
-                is UiState.Ok -> Result(st.s, hist, historyBlock)
+                is UiState.Ok -> Result(st.s, hist, historyBlock, onMotdTap = { if (MotdTaps.tap()) boardFor = sel.id })
                 is UiState.Err -> LazyColumn(verticalArrangement = Arrangement.spacedBy(Gap.Card)) {
                     item { Text("Can't reach server: ${st.msg}", color = Dim) }
                     historyBlock()
@@ -397,6 +409,18 @@ fun App() {
                     },
                 )
             }
+            if (confirmStop) AlertDialog(
+                onDismissRequest = { confirmStop = false },
+                containerColor = PanelColor, titleContentColor = White, textContentColor = White,
+                title = { Text("Turn off player history?") },
+                text = { Text("Stops recording for ${sel.name}. Saved history stays.") },
+                confirmButton = {
+                    Row {
+                        TextButton(onClick = { confirmStop = false }) { Text("Cancel") }
+                        TextButton(onClick = { confirmStop = false; setRecord(sel.id, false) }) { Text("Turn off") }
+                    }
+                },
+            )
             if (confirmClear) AlertDialog(
                 onDismissRequest = { confirmClear = false },
                 containerColor = PanelColor, titleContentColor = White, textContentColor = White,
@@ -514,7 +538,7 @@ fun InfoRow(k: String, v: androidx.compose.ui.text.AnnotatedString, vertical: an
     }
 
 @Composable
-fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> Unit = {}) {
+fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> Unit = {}, onMotdTap: () -> Unit = {}) {
     LazyColumn(verticalArrangement = Arrangement.spacedBy(Gap.Card)) {
         item {
             Panel {
@@ -528,7 +552,14 @@ fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> 
                         }
                     }
                     if (bmp != null) { Image(bmp, null, Modifier.size(56.dp)); Spacer(Modifier.width(12.dp)) }
-                    Text(s.motd.ifEmpty { "(no MOTD)" })
+                    // No ripple: the secret leaderboard stays a secret.
+                    Text(
+                        s.motd.ifEmpty { "(no MOTD)" },
+                        Modifier.clickable(
+                            interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                            indication = null, onClick = onMotdTap,
+                        ),
+                    )
                 }
             }
         }
@@ -576,7 +607,7 @@ fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> 
                 if (!s.fullPlayerList && s.online > 0) {
                     Spacer(Modifier.height(Gap.Block))
                     Text(
-                        "Sample only (enable-query is off)",
+                        if (s.queryWorks) "Sample only (query missed, retrying)" else "Sample only (enable-query is off)",
                         style = MaterialTheme.typography.bodySmall, color = Dim,
                     )
                 }

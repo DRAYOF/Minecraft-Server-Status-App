@@ -39,6 +39,7 @@ class MonitorService : Service() {
         var count = -1
         var lastFull = false
         var lastQueryTry = 0L
+        var queryWorks = false // the query answered before: a miss is a lost packet, so retry next round
         var fails = 0          // missed pings in a row
         var everOk = false     // answered at least once since watching started (no alert at startup)
         var down = false       // announced as offline
@@ -153,7 +154,7 @@ class MonitorService : Service() {
         val (host, port) = parseAddress(sv.address)
         // The extra full-list (query) attempt costs a UDP timeout, so only retry it every 5 minutes.
         val now = System.currentTimeMillis()
-        val tryQuery = t.lastFull || now - t.lastQueryTry > 5 * 60_000L
+        val tryQuery = t.lastFull || t.queryWorks || now - t.lastQueryTry > 5 * 60_000L
         if (!t.lastFull && tryQuery) t.lastQueryTry = now
         // withPing = false: skip the latency round trip, which neither alerts nor history need.
         val res = runCatching { McPing.fetch(host, port, tryQuery, withPing = false) }
@@ -162,6 +163,7 @@ class MonitorService : Service() {
         serverAlerts(sv, t, res.getOrNull())
         res.onSuccess { s ->
             t.lastFull = s.fullPlayerList
+            t.queryWorks = s.queryWorks
             // Names are reliable only with the full list (query) or when the sample covers everyone.
             val complete = s.fullPlayerList || s.players.size >= s.online
             if (sv.record && complete) Sessions.observe(this, sv.id, s.players)
