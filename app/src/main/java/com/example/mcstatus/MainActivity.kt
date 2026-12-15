@@ -257,6 +257,7 @@ fun App() {
     // Refresh every server every 10s; the open server also tries the full player list.
     LaunchedEffect(servers.map { Triple(it.id, it.address, it.record) }, selectedId, fg, refreshTick) {
         if (!fg) return@LaunchedEffect // no polling while the app is in the background
+        var hadMiss = false
         while (true) {
             refreshing = true
             coroutineScope {
@@ -276,10 +277,12 @@ fun App() {
                     }
                 }.awaitAll()
             }
-            // A recorded server didn't answer the phone: confirm with Cloudflare right away
-            // instead of trusting the phone's connection.
-            if (servers.any { it.record && statuses[it.id] is UiState.Err } && Cloud.synced(ctx) &&
+            // A recorded server didn't answer the phone (or just came back after a miss): confirm with
+            // Cloudflare right away instead of trusting the phone's connection.
+            val miss = servers.any { it.record && statuses[it.id] is UiState.Err }
+            if ((miss || hadMiss) && Cloud.synced(ctx) &&
                 withContext(Dispatchers.IO) { Cloud.syncIfDue(ctx, 30_000L) }) histTick++
+            hadMiss = miss
             refreshing = false
             delay(SettingsStore.load(ctx).uiRefreshSec * 1000L)
         }

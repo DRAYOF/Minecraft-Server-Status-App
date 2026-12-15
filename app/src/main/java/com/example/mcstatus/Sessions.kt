@@ -533,7 +533,7 @@ object Sessions {
         // Cloudflare is the source of truth up to its last check of this server. The phone's own
         // "still open" only counts when it is newer than that (e.g. someone joined a minute ago).
         val cloudAt = cloudCheckedAt(ctx, db, address)
-        val rows = LinkedHashMap<String, MutableList<LongArray>>() // member -> [start, end, open, from cloud]
+        val rows = LinkedHashMap<String, MutableList<LongArray>>() // member -> [start, end, open, source: 0 phone, 1 cloud, 2 phone older than cloud]
         val names = HashMap<String, MutableSet<String>>()          // member -> usernames seen
         db.rawQuery(
             "SELECT player, start_ms, end_ms, open FROM sessions WHERE server_id=? ORDER BY start_ms",
@@ -544,8 +544,11 @@ object Sessions {
                 val m = alias[p] ?: p
                 names.getOrPut(m) { mutableSetOf() }.add(p)
                 val end = c.getLong(2)
-                val open = if (c.getLong(3) == 1L && (cloudAt == null || end > cloudAt)) 1L else 0L
-                rows.getOrPut(m) { mutableListOf() }.add(longArrayOf(c.getLong(1), end, open, 0L))
+                // Last seen by the phone before the tracker's latest check: the phone has no say on
+                // whether it is still going (marked 2), only on the time it covers.
+                val stale = cloudAt != null && end <= cloudAt
+                val open = if (c.getLong(3) == 1L && !stale) 1L else 0L
+                rows.getOrPut(m) { mutableListOf() }.add(longArrayOf(c.getLong(1), end, open, if (stale) 2L else 0L))
             }
         }
         // Sessions from the cloud tracker. The phone and the tracker often saw the same play time;
@@ -570,7 +573,10 @@ object Sessions {
                 val cur = out.lastOrNull()
                 val cloudStillOn = cur != null && cur[3] == 1L && cur[2] == 1L && s[0] - cur[1] <= gap
                 if (cur != null && (s[0] <= cur[1] || cloudStillOn)) {
-                    if (s[1] >= cur[1]) { cur[1] = s[1]; cur[2] = s[2]; cur[3] = s[3] }
+                    if (s[1] >= cur[1]) {
+                        cur[1] = s[1]
+                        if (s[3] != 2L) { cur[2] = s[2]; cur[3] = s[3] }
+                    }
                     else if (s[2] == 1L) cur[2] = 1L
                 } else out.add(s.copyOf())
             }
