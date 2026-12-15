@@ -52,6 +52,7 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -451,6 +452,7 @@ private val MonthTotalW = 64.dp
 fun MemberCard(
     m: MemberStats, onlineNow: Boolean, expanded: Boolean, onToggle: () -> Unit,
     onMerge: () -> Unit, onSplit: () -> Unit,
+    onEditUuid: () -> Unit, onRefreshName: () -> Unit, refreshingName: Boolean,
 ) {
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
     // Collapsed by default: tap the header to show the full stats. Only one card is open at a time.
@@ -464,7 +466,7 @@ fun MemberCard(
             // Header: name, Online now tag and arrow only, with room around the tag.
             Row(Modifier.heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    m.name, Modifier.weight(1f).padding(end = Gap.Block), style = MaterialTheme.typography.titleMedium,
+                    m.shown, Modifier.weight(1f).padding(end = Gap.Block), style = MaterialTheme.typography.titleMedium,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
                 // Total playtime while collapsed; it fades out as the card opens (the full stats show it).
@@ -505,9 +507,22 @@ fun MemberCard(
                     },
                     style = MaterialTheme.typography.bodySmall, color = dim,
                 )
-                if (m.usernames.size > 1 || m.usernames.firstOrNull() != m.name)
+                if (m.usernames.size > 1 || m.usernames.firstOrNull() != m.shown)
                     Text("Usernames: " + m.usernames.joinToString(", "), Modifier.padding(top = Gap.Line),
                         style = MaterialTheme.typography.bodySmall, color = dim)
+                // The UUID the user assigned (Edit fixes a misclick); the name check only runs on Refresh name.
+                Row(Modifier.fillMaxWidth().padding(top = Gap.Line), verticalAlignment = Alignment.CenterVertically) {
+                    Text("UUID", Modifier.padding(end = Gap.Block), style = MaterialTheme.typography.bodySmall, color = dim)
+                    Text(
+                        m.uuid?.let(::shortUuid) ?: "Not set", Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodySmall, color = if (m.uuid == null) dim else MaterialTheme.colorScheme.onSurface,
+                        fontFamily = if (m.uuid == null) null else FontFamily.Monospace, maxLines = 1,
+                    )
+                    TextButton(onClick = onEditUuid) { Text(if (m.uuid == null) "Set" else "Edit") }
+                }
+                m.nameCheckedAt?.let {
+                    Text("Name checked ${fmtWhen(it)}", style = MaterialTheme.typography.bodySmall, color = dim)
+                }
                 Spacer(Modifier.height(Gap.Block))
                 // What happened per day comes first, then the overall numbers.
                 val w = m.week
@@ -527,8 +542,10 @@ fun MemberCard(
                     "%.1f sessions".format(m.sessions.toDouble() / m.activeDays))
                 Stat("Average session", fmtDur(m.totalMs / maxOf(m.sessions, 1)))
                 Row(Modifier.fillMaxWidth().padding(top = Gap.Line), horizontalArrangement = Arrangement.End) {
-                    if (m.usernames.size > 1 || m.usernames.firstOrNull() != m.name)
-                        TextButton(onClick = onSplit) { Text("Split") }
+                    if (m.uuid != null) TextButton(onClick = onRefreshName, enabled = !refreshingName) {
+                        Text(if (refreshingName) "Refreshing…" else "Refresh name")
+                    }
+                    if (m.manual) TextButton(onClick = onSplit) { Text("Split") }
                     TextButton(onClick = onMerge) { Text("Merge") }
                 }
             }
@@ -563,7 +580,7 @@ fun MergeDialog(
         containerColor = PanelColor,
         titleContentColor = MaterialTheme.colorScheme.onSurface,
         textContentColor = MaterialTheme.colorScheme.onSurface,
-        title = { Text("Merge with ${base.name}") },
+        title = { Text("Merge with ${base.shown}") },
         text = {
             Column {
                 OutlinedTextField(name, { name = it }, label = { Text("Member name") }, singleLine = true)
@@ -579,8 +596,8 @@ fun MergeDialog(
                         ) {
                             Checkbox(checked = on, onCheckedChange = { picked = if (it) picked + o.name else picked - o.name })
                             Column {
-                                Text(o.name)
-                                if (o.usernames.size > 1 || o.usernames.firstOrNull() != o.name)
+                                Text(o.shown)
+                                if (o.usernames.size > 1 || o.usernames.firstOrNull() != o.shown)
                                     Text(o.usernames.joinToString(", "), style = MaterialTheme.typography.bodySmall, color = dim)
                             }
                         }
@@ -600,6 +617,107 @@ fun MergeDialog(
     )
 }
 
+/** One choice in a pick-one list: radio, title and an optional dim line under it. */
+@Composable
+private fun PickRow(on: Boolean, title: String, sub: String?, mono: Boolean = false, onPick: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable(onClick = onPick), verticalAlignment = Alignment.CenterVertically) {
+        RadioButton(selected = on, onClick = onPick)
+        Column(Modifier.padding(vertical = Gap.Line)) {
+            Text(title, fontFamily = if (mono) FontFamily.Monospace else null, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (sub != null) Text(sub, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+/** Card names (and their usernames) whose player owns the in-game name [owner]. */
+private fun ownerCard(owner: String?, all: List<MemberStats>): MemberStats? =
+    owner?.let { o -> all.firstOrNull { m -> m.usernames.any { it.equals(o, ignoreCase = true) } } }
+
+/**
+ * Asks which player a newly seen UUID belongs to. [onSave] gets the in-game name to tie it to
+ * (one of the chosen card's names, or the name it was seen with for a new player).
+ * Skip = don't ask again (it can still be set from a card's UUID Edit).
+ */
+@Composable
+fun AssignUuidDialog(
+    seen: SeenUuid, all: List<MemberStats>, left: Int,
+    onSave: (String) -> Unit, onSkip: () -> Unit, onDismiss: () -> Unit,
+) {
+    val seenAs = seen.names.firstOrNull() ?: ""
+    val cards = all.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.shown })
+    // Start on the card that already has this name; otherwise on "New player".
+    val guess = cards.firstOrNull { m -> m.usernames.any { u -> seen.names.any { it.equals(u, ignoreCase = true) } } }
+    var pick by remember(seen.uuid) { mutableStateOf(guess?.name) } // null = new player
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = PanelColor,
+        titleContentColor = MaterialTheme.colorScheme.onSurface,
+        textContentColor = MaterialTheme.colorScheme.onSurface,
+        title = { Text("Who is this?") },
+        text = {
+            Column {
+                Text(seen.names.joinToString(", "), style = MaterialTheme.typography.titleMedium)
+                Text(shortUuid(seen.uuid) + if (left > 1) "  ·  1 of $left" else "",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontFamily = FontFamily.Monospace)
+                Spacer(Modifier.height(Gap.Item))
+                Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) {
+                    for (m in cards) {
+                        val sub = m.usernames.takeIf { it.size > 1 || it.firstOrNull() != m.shown }?.joinToString(", ")
+                        PickRow(pick == m.name, m.shown, sub) { pick = m.name }
+                    }
+                    PickRow(pick == null, "New player", seenAs) { pick = null }
+                }
+            }
+        },
+        confirmButton = {
+            Row {
+                TextButton(onClick = onSkip) { Text("Skip") }
+                TextButton(onClick = {
+                    val card = cards.firstOrNull { it.name == pick }
+                    onSave(if (card == null) seenAs else Sessions.ownerName(card))
+                }) { Text("Save") }
+            }
+        },
+    )
+}
+
+/** Changes (or removes) the UUID of a player card, e.g. after picking the wrong player. */
+@Composable
+fun EditUuidDialog(
+    m: MemberStats, seen: List<SeenUuid>, all: List<MemberStats>,
+    onSave: (String?) -> Unit, onDismiss: () -> Unit,
+) {
+    // UUIDs seen with this player's names first, then the rest, newest first.
+    val mine = seen.filter { s -> s.names.any { n -> m.usernames.any { it.equals(n, ignoreCase = true) } } }
+    val list = mine + (seen - mine.toSet())
+    var pick by remember(m.name) { mutableStateOf(m.uuid) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = PanelColor,
+        titleContentColor = MaterialTheme.colorScheme.onSurface,
+        textContentColor = MaterialTheme.colorScheme.onSurface,
+        title = { Text("UUID for ${m.shown}") },
+        text = {
+            Column(Modifier.heightIn(max = 340.dp).verticalScroll(rememberScrollState())) {
+                PickRow(pick == null, "None", null) { pick = null }
+                for (s in list) {
+                    val owner = ownerCard(s.owner, all)?.takeIf { it.name != m.name }
+                    val sub = s.names.joinToString(", ") + (owner?.let { " · now ${it.shown}" } ?: "")
+                    PickRow(pick == s.uuid, shortUuid(s.uuid), sub, mono = true) { pick = s.uuid }
+                }
+            }
+        },
+        confirmButton = {
+            Row {
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+                TextButton(onClick = { onSave(pick) }, enabled = pick != m.uuid) { Text("Save") }
+            }
+        },
+    )
+}
+
 fun LazyListScope.historyItems(
     hist: History?,
     recording: Boolean,
@@ -611,6 +729,10 @@ fun LazyListScope.historyItems(
     openCard: String?,
     onOpenCard: (String?) -> Unit,
     storageBytes: Long?,
+    onAssignUuid: () -> Unit,
+    onEditUuid: (MemberStats) -> Unit,
+    onRefreshName: (MemberStats) -> Unit,
+    refreshingName: String?,
 ) {
     val status = (live as? UiState.Ok)?.s
     // One source of truth for "online now": the same live check the header uses. Online members first.
@@ -651,6 +773,19 @@ fun LazyListScope.historyItems(
                 "$onlineCount online now",
                 Modifier.padding(top = if (lines.isEmpty()) 0.dp else Gap.Line), style = small, color = OnlineGreen,
             )
+            // UUIDs seen in the server list that nobody has been asked about yet.
+            val fresh = hist?.newUuids.orEmpty()
+            if (fresh.isNotEmpty()) {
+                Spacer(Modifier.height(Gap.Item))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "New UUID · " + (fresh.first().names.firstOrNull() ?: "") + if (fresh.size > 1) " +${fresh.size - 1}" else "",
+                        Modifier.weight(1f).padding(end = Gap.Block), style = small, color = OnlineGreen,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                    TextButton(onClick = onAssignUuid) { Text("Assign") }
+                }
+            }
             if (recording && status != null && !status.fullPlayerList && status.online > status.players.size) {
                 Spacer(Modifier.height(Gap.Block))
                 Text(
@@ -674,6 +809,8 @@ fun LazyListScope.historyItems(
                 m, on, expanded = openCard == m.name,
                 onToggle = { onOpenCard(if (openCard == m.name) null else m.name) },
                 onMerge = { onMerge(m) }, onSplit = { onSplit(m) },
+                onEditUuid = { onEditUuid(m) }, onRefreshName = { onRefreshName(m) },
+                refreshingName = refreshingName == m.name,
             )
         }
     }

@@ -16,6 +16,7 @@ data class ServerStatus(
     val favicon: String?,
     val extras: Map<String, String>,
     val queryWorks: Boolean = false, // the full-list query has answered before, so a miss is just a lost packet
+    val ids: Map<String, String> = emptyMap(), // name -> UUID from the status list (up to ~12 players at a time)
 )
 
 object McPing {
@@ -108,8 +109,23 @@ object McPing {
                 latencyMs = latency,
                 favicon = j.optString("favicon").ifEmpty { null },
                 extras = emptyMap(),
+                ids = realIds(sample, names),
             )
         }
+    }
+
+    /** UUIDs of the [names] that passed [realNames]: name -> UUID. Fake all-zero ids are skipped. */
+    internal fun realIds(sample: org.json.JSONArray?, names: List<String>): Map<String, String> {
+        if (sample == null || names.isEmpty()) return emptyMap()
+        val keep = names.toSet()
+        val out = LinkedHashMap<String, String>()
+        for (i in 0 until sample.length()) {
+            val p = sample.optJSONObject(i) ?: continue
+            val name = p.optString("name")
+            if (name !in keep) continue
+            cleanUuid(p.optString("id"))?.let { out[name] = it }
+        }
+        return out
     }
 
     /**

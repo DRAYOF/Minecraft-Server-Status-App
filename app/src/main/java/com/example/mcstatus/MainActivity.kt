@@ -268,6 +268,7 @@ fun App() {
                         val r = runCatching { McPing.fetch(h, p, sv.id == selectedId) }
                         if (sv.record) Sessions.pingResult(ctx, sv.id, r.isSuccess)
                         r.getOrNull()?.let { res ->
+                            if (sv.record) Sessions.seeUuids(ctx, sv.id, res.ids)
                             if (sv.record && (res.fullPlayerList || res.players.size >= res.online))
                                 Sessions.observe(ctx, sv.id, res.players)
                         }
@@ -358,6 +359,9 @@ fun App() {
             var mergeError by remember(sel.id) { mutableStateOf<String?>(null) }
             var splitTarget by remember(sel.id) { mutableStateOf<MemberStats?>(null) }
             var openCard by rememberSaveable(sel.id) { mutableStateOf<String?>(null) } // the one open player card
+            var assigning by remember(sel.id) { mutableStateOf(false) }        // "Who is this?" for new UUIDs
+            var uuidEdit by remember(sel.id) { mutableStateOf<MemberStats?>(null) }
+            var refreshingName by remember(sel.id) { mutableStateOf<String?>(null) }
             val historyBlock: LazyListScope.() -> Unit = {
                 historyItems(
                     // Turning recording on is instant; turning it off asks first, so a misclick can't stop it.
@@ -367,6 +371,24 @@ fun App() {
                     openCard = openCard,
                     onOpenCard = { openCard = it },
                     storageBytes = storage,
+                    onAssignUuid = { assigning = true },
+                    onEditUuid = { uuidEdit = it },
+                    onRefreshName = { m ->
+                        val uuid = m.uuid
+                        if (uuid != null && refreshingName == null) scope.launch {
+                            refreshingName = m.name
+                            // Only here does the app ask Mojang for a name: when the user taps Refresh name.
+                            val r = withContext(Dispatchers.IO) { runCatching { Mojang.nameOf(uuid) } }
+                            r.onSuccess { name ->
+                                if (name != null) {
+                                    withContext(Dispatchers.IO) { Sessions.saveAccountName(ctx, sel.id, uuid, name) }
+                                    histTick++
+                                } else Toast.makeText(ctx, "No Minecraft account with this UUID", Toast.LENGTH_SHORT).show()
+                            }.onFailure { Toast.makeText(ctx, "Can't reach Mojang. Try again.", Toast.LENGTH_SHORT).show() }
+                            refreshingName = null
+                        }
+                    },
+                    refreshingName = refreshingName,
                 )
             }
             when (st) {
@@ -389,11 +411,36 @@ fun App() {
                     onDismiss = { mergeBase = null },
                 )
             }
+            val fresh = hist?.newUuids.orEmpty()
+            LaunchedEffect(fresh.isEmpty()) { if (fresh.isEmpty()) assigning = false }
+            if (assigning) fresh.firstOrNull()?.let { seen ->
+                fun answer(member: String) = scope.launch {
+                    withContext(Dispatchers.IO) { Sessions.assignUuid(ctx, sel.id, seen.uuid, member) }
+                    histTick++ // the next new UUID (if any) is asked right after
+                }
+                AssignUuidDialog(
+                    seen, hist?.members.orEmpty(), fresh.size,
+                    onSave = { answer(it) }, onSkip = { answer("") }, onDismiss = { assigning = false },
+                )
+            }
+            uuidEdit?.let { m ->
+                EditUuidDialog(
+                    m, hist?.uuids.orEmpty(), hist?.members.orEmpty(),
+                    onSave = { uuid ->
+                        uuidEdit = null
+                        scope.launch {
+                            withContext(Dispatchers.IO) { Sessions.setMemberUuid(ctx, sel.id, m, uuid) }
+                            histTick++
+                        }
+                    },
+                    onDismiss = { uuidEdit = null },
+                )
+            }
             splitTarget?.let { m ->
                 AlertDialog(
                     onDismissRequest = { splitTarget = null },
                     containerColor = PanelColor, titleContentColor = White, textContentColor = White,
-                    title = { Text("Split ${m.name}?") },
+                    title = { Text("Split ${m.shown}?") },
                     text = { Text("${m.usernames.joinToString(", ")} become separate members again.") },
                     confirmButton = {
                         Row {
@@ -592,7 +639,7 @@ fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> 
                 )
                 // Show the merged member name next to a username, the same name the player cards use.
                 val memberOf = remember(hist) {
-                    hist?.members.orEmpty().flatMap { m -> m.usernames.map { it.lowercase() to m.name } }.toMap()
+                    hist?.members.orEmpty().flatMap { m -> m.usernames.map { it.lowercase() to m.shown } }.toMap()
                 }
                 s.players.forEach { p ->
                     Row(Modifier.padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {

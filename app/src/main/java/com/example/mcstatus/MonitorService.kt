@@ -166,6 +166,7 @@ class MonitorService : Service() {
             t.queryWorks = s.queryWorks
             // Names are reliable only with the full list (query) or when the sample covers everyone.
             val complete = s.fullPlayerList || s.players.size >= s.online
+            if (sv.record) Sessions.seeUuids(this, sv.id, s.ids)
             if (sv.record && complete) Sessions.observe(this, sv.id, s.players)
             if (sv.notify) {
                 val cfg = SettingsStore.load(this)
