@@ -350,13 +350,15 @@ fun App() {
                 value = withContext(Dispatchers.IO) { Sessions.storageBytes(ctx) }
             }
             var confirmClear by remember { mutableStateOf(false) }
+            var confirmStop by remember(sel.id) { mutableStateOf(false) }
             var mergeBase by remember(sel.id) { mutableStateOf<MemberStats?>(null) }
             var mergeError by remember(sel.id) { mutableStateOf<String?>(null) }
             var splitTarget by remember(sel.id) { mutableStateOf<MemberStats?>(null) }
             var openCard by rememberSaveable(sel.id) { mutableStateOf<String?>(null) } // the one open player card
             val historyBlock: LazyListScope.() -> Unit = {
                 historyItems(
-                    hist, sel.record, st, { on -> setRecord(sel.id, on) }, { confirmClear = true },
+                    // Turning recording on is instant; turning it off asks first, so a misclick can't stop it.
+                    hist, sel.record, st, { on -> if (on) setRecord(sel.id, true) else confirmStop = true }, { confirmClear = true },
                     onMerge = { mergeError = null; mergeBase = it },
                     onSplit = { splitTarget = it },
                     openCard = openCard,
@@ -404,6 +406,18 @@ fun App() {
                     },
                 )
             }
+            if (confirmStop) AlertDialog(
+                onDismissRequest = { confirmStop = false },
+                containerColor = PanelColor, titleContentColor = White, textContentColor = White,
+                title = { Text("Turn off player history?") },
+                text = { Text("Stops recording for ${sel.name}. Saved history stays.") },
+                confirmButton = {
+                    Row {
+                        TextButton(onClick = { confirmStop = false }) { Text("Cancel") }
+                        TextButton(onClick = { confirmStop = false; setRecord(sel.id, false) }) { Text("Turn off") }
+                    }
+                },
+            )
             if (confirmClear) AlertDialog(
                 onDismissRequest = { confirmClear = false },
                 containerColor = PanelColor, titleContentColor = White, textContentColor = White,
