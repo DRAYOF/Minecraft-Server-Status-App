@@ -902,7 +902,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                     placeholder = { Text("XXXX-XXXX-XXXX") },
                     isError = cError != null,
                     keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                        capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.Characters, autoCorrect = false,
+                        capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.Characters,
                         keyboardType = androidx.compose.ui.text.input.KeyboardType.Password,
                     ),
                 )

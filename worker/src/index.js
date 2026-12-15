@@ -24,7 +24,7 @@
 //   GET    /api/admin                -> admin: codes, phones (with request stats), server counts
 //   POST   /api/admin/invites        -> admin: {"note","level","maxServers","dailyLimit"} -> a new one-time code (7 days)
 //   DELETE /api/admin/invites/CODE   -> admin: cancel an unused code
-//   PATCH  /api/admin/devices/ID     -> admin: {"name","level","maxServers","dailyLimit","paused","resetCount"}
+//   POST   /api/admin/devices/ID     -> admin (PATCH also works): {"name","level","maxServers","dailyLimit","paused","resetCount"}
 //   DELETE /api/admin/devices/ID     -> admin: revoke a phone (its key stops working, its servers are dropped)
 import { connect } from "cloudflare:sockets";
 import { DurableObject } from "cloudflare:workers";
@@ -775,11 +775,12 @@ export default {
       if (!env.ADMIN || env.ADMIN.length < 16) return json({ error: "ADMIN secret is not set (use 16+ characters)." }, 503);
       if (!same(got, env.ADMIN)) return json({ error: "Wrong admin password." }, 401);
       const body = req.method === "POST" || req.method === "PATCH" ? (await req.json().catch(() => null)) || {} : {};
+      const edit = req.method === "PATCH" || req.method === "POST"; // POST too: Android's HttpURLConnection can't send PATCH
       if (path === "/api/admin" && req.method === "GET") return reply(await stub(env).adminList(now));
       if (path === "/api/admin/invites" && req.method === "POST") return reply(await stub(env).createInvite(body, now));
       const m = path.match(/^\/api\/admin\/(invites|devices)\/([A-Za-z0-9_-]{1,40})$/);
       if (m && m[1] === "invites" && req.method === "DELETE") return reply(await stub(env).cancelInvite(m[2], now));
-      if (m && m[1] === "devices" && req.method === "PATCH") return reply(await stub(env).editDevice(m[2], body, now));
+      if (m && m[1] === "devices" && edit) return reply(await stub(env).editDevice(m[2], body, now));
       if (m && m[1] === "devices" && req.method === "DELETE") return reply(await stub(env).removeDevice(m[2], now));
       return json({ error: "Not found" }, 404);
     }
