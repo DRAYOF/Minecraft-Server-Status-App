@@ -168,6 +168,7 @@ fun App() {
     val fg by inForeground
     var showSettings by remember { mutableStateOf(false) }
     var showChat by remember { mutableStateOf(false) }
+    var boardFor by remember { mutableStateOf<String?>(null) } // server id whose secret leaderboard is open
     var refreshTick by remember { mutableIntStateOf(0) }
     var refreshing by remember { mutableStateOf(false) }
     var histTick by remember { mutableIntStateOf(0) }
@@ -307,6 +308,8 @@ fun App() {
             SettingsScreen { showSettings = false }
         } else if (showChat) {
             ChatScreen { showChat = false }
+        } else if (sel != null && boardFor == sel.id) {
+            LeaderboardScreen(sel, histTick) { boardFor = null }
         } else if (sel == null) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("SERVERS", style = MaterialTheme.typography.titleMedium, letterSpacing = 3.sp)
@@ -367,7 +370,7 @@ fun App() {
                 )
             }
             when (st) {
-                is UiState.Ok -> Result(st.s, hist, historyBlock)
+                is UiState.Ok -> Result(st.s, hist, historyBlock, onMotdTap = { if (MotdTaps.tap()) boardFor = sel.id })
                 is UiState.Err -> LazyColumn(verticalArrangement = Arrangement.spacedBy(Gap.Card)) {
                     item { Text("Can't reach server: ${st.msg}", color = Dim) }
                     historyBlock()
@@ -535,7 +538,7 @@ fun InfoRow(k: String, v: androidx.compose.ui.text.AnnotatedString, vertical: an
     }
 
 @Composable
-fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> Unit = {}) {
+fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> Unit = {}, onMotdTap: () -> Unit = {}) {
     LazyColumn(verticalArrangement = Arrangement.spacedBy(Gap.Card)) {
         item {
             Panel {
@@ -549,7 +552,14 @@ fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> 
                         }
                     }
                     if (bmp != null) { Image(bmp, null, Modifier.size(56.dp)); Spacer(Modifier.width(12.dp)) }
-                    Text(s.motd.ifEmpty { "(no MOTD)" })
+                    // No ripple: the secret leaderboard stays a secret.
+                    Text(
+                        s.motd.ifEmpty { "(no MOTD)" },
+                        Modifier.clickable(
+                            interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                            indication = null, onClick = onMotdTap,
+                        ),
+                    )
                 }
             }
         }
