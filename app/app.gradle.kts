@@ -12,8 +12,8 @@ android {
         targetSdk = 34
         // Raise versionCode for every new version: Android only installs an update over the
         // old app when the number is the same or higher.
-        versionCode = 25
-        versionName = "2.4"
+        versionCode = 26
+        versionName = "2.4.1"
     }
     // Two builds from the same code:
     //   dev    = the owner's app: own tracker address + token, makes invite codes, up to 6 servers.
@@ -25,7 +25,6 @@ android {
     productFlavors {
         create("dev") {
             dimension = "build"
-            versionNameSuffix = "-dev"
             buildConfigField("boolean", "DEV", "true")
             buildConfigField("int", "MAX_SERVERS", "6")
             manifestPlaceholders["appLabel"] = "MC Status Dev"

@@ -89,12 +89,12 @@ to stop the tracker itself, delete the `mc-status-tracker` Worker in the Cloudfl
 
 ### Sharing your tracker: invite codes and two builds
 
-Each build makes two APKs:
+The app comes in two builds from the same code (product flavors `dev` and `public`):
 
-- **MC-Status-App-Dev-vX.Y.apk** (dev build, for the owner): Settings > Playtime tracker takes your own
+- **Dev build** (owner only, built in the private dev repo as MC-Status-App-Dev-vX.Y.apk): Settings > Playtime tracker takes your own
   tracker address and token, like before. Once it syncs, an **Invites** panel lets you make one-time codes
   (each works once, for 7 days), cancel unused ones, and see or remove the phones that joined. Up to 6 servers.
-- **MC-Status-App-vX.Y.apk** (public build): Settings > Playtime tracker only takes an invite code. The app
+- **Public build** (this repo, MC-Status-App-vX.Y.apk): Settings > Playtime tracker only takes an invite code. The app
   sends it to the shared tracker once; the Worker marks it used and gives that phone its own private key.
   Up to 2 servers per phone.
 
