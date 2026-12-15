@@ -115,7 +115,7 @@ fun LeaderboardScreen(server: Server, refresh: Int, onBack: () -> Unit) {
                                 color = when (i) { 0 -> Gold; 1 -> Silver; 2 -> Bronze; else -> dim },
                             )
                             Text(
-                                m.name, Modifier.weight(1f).padding(end = Gap.Block),
+                                m.shown, Modifier.weight(1f).padding(end = Gap.Block),
                                 style = MaterialTheme.typography.titleMedium,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis,
                             )

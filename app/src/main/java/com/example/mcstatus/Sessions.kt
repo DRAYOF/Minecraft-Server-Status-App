@@ -19,10 +19,31 @@ object Net {
     }.getOrDefault(true)
 }
 
+/** A UUID in lower-case dashed form, or null if [raw] isn't one (or is the all-zero fake). */
+internal fun cleanUuid(raw: String?): String? {
+    val m = Regex("^([0-9a-fA-F]{8})-?([0-9a-fA-F]{4})-?([0-9a-fA-F]{4})-?([0-9a-fA-F]{4})-?([0-9a-fA-F]{12})$")
+        .matchEntire(raw?.trim() ?: return null) ?: return null
+    val u = m.groupValues.drop(1).joinToString("-").lowercase()
+    return if (u.all { it == '0' || it == '-' }) null else u
+}
+
+/** Short form of a UUID for the screen, e.g. "069a79f4…1d4b". */
+fun shortUuid(u: String): String = u.take(8) + "…" + u.takeLast(4)
+
+/**
+ * A UUID the phone saw in the server list, with every name it was shown with (newest first).
+ * [owner] = in-game name of the player it was assigned to; [answered] = the user assigned or skipped it.
+ */
+class SeenUuid(val uuid: String, val names: List<String>, val firstSeen: Long, val owner: String?, val answered: Boolean)
+
 /** Per-member summary built from recorded sessions. */
 class MemberStats(
-    val name: String,
-    val usernames: List<String>, // every in-game name merged into this member (just [name] if unmerged)
+    val name: String,           // the member's key (an in-game name, or the name picked when merging)
+    val usernames: List<String>, // every in-game name of this member: merged by hand or seen with its UUID
+    val manual: Boolean,        // merged by hand, so it can be split again
+    val uuid: String?,          // the UUID the user assigned to this member
+    val accountName: String?,   // name Mojang gave for [uuid] the last time the user pressed Refresh name
+    val nameCheckedAt: Long?,
     val sessions: Int,          // play sessions (switching between merged usernames doesn't start a new one)
     val totalMs: Long,
     val lastStart: Long,        // start of the latest session
@@ -36,6 +57,8 @@ class MemberStats(
 ) {
     /** The current week. */
     val week: WeekStats = log.week(0)
+    /** Name shown on the card: the account name from the UUID lookup, once there is one. */
+    val shown: String get() = accountName ?: name
 }
 
 /**
@@ -176,9 +199,38 @@ class PlayLog(
 /** The orange weekday average shows once this many full days of data exist for a member. */
 const val AVG_MIN_DAYS = 14
 
-class History(val since: Long?, val sessionCount: Int, val members: List<MemberStats>)
+class History(
+    val since: Long?, val sessionCount: Int, val members: List<MemberStats>,
+    val uuids: List<SeenUuid> = emptyList(), // every UUID seen in the server list, newest first
+) {
+    /** UUIDs the user hasn't been asked about yet, oldest first. */
+    val newUuids: List<SeenUuid> get() = uuids.filter { !it.answered }.sortedBy { it.firstSeen }
+}
 
-internal class SessionDb(ctx: Context) : SQLiteOpenHelper(ctx, "sessions.db", null, 3) {
+/**
+ * UUIDs seen by the phone's ping and the player the user said each one belongs to, for one server.
+ * Sessions stay recorded by name; a name seen with an assigned UUID counts toward that UUID's player.
+ */
+internal class UuidBook(seen: List<Seen>, val owners: Map<String, String>) {
+    class Seen(val name: String, val uuid: String, val first: Long, val last: Long)
+
+    /** lower-case name -> the UUIDs it was seen with, oldest first. */
+    private val byName: Map<String, List<Seen>> =
+        seen.groupBy { it.name.lowercase() }.mapValues { (_, l) -> l.sortedBy { it.first } }
+    val byUuid: Map<String, List<Seen>> = seen.groupBy { it.uuid }
+
+    /**
+     * The UUID [name] had at time [t]: the newest one first seen by then. Sessions from before the name
+     * was ever seen with a UUID go to the first one, so if a name later passes to someone else, the older
+     * sessions stay with the first person.
+     */
+    fun uuidAt(name: String, t: Long): String? {
+        val l = byName[name.lowercase()] ?: return null
+        return (l.lastOrNull { it.first <= t } ?: l.first()).uuid
+    }
+}
+
+internal class SessionDb(ctx: Context) : SQLiteOpenHelper(ctx, "sessions.db", null, 4) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             "CREATE TABLE sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, server_id TEXT NOT NULL, " +
@@ -189,6 +241,23 @@ internal class SessionDb(ctx: Context) : SQLiteOpenHelper(ctx, "sessions.db", nu
         db.execSQL("CREATE TABLE meta (server_id TEXT PRIMARY KEY, last_obs INTEGER NOT NULL)")
         createMerges(db)
         createCloud(db)
+        createUuids(db)
+    }
+
+    /**
+     * uuid_seen: each name + UUID pair the phone's ping saw in the server list.
+     * uuid_owner: which player the user said a UUID belongs to ([member] is one of that player's
+     * in-game names, so merges carry it along; '' = skipped), plus the name from the last Mojang lookup.
+     */
+    private fun createUuids(db: SQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS uuid_seen (server_id TEXT NOT NULL, name TEXT NOT NULL COLLATE NOCASE, " +
+                "uuid TEXT NOT NULL, first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL, PRIMARY KEY(server_id, name, uuid))"
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS uuid_owner (server_id TEXT NOT NULL, uuid TEXT NOT NULL, member TEXT NOT NULL, " +
+                "mojang_name TEXT, checked_ms INTEGER, PRIMARY KEY(server_id, uuid))"
+        )
     }
 
     /** Maps an in-game username to the member (real person) it belongs to, per server. */
@@ -214,6 +283,7 @@ internal class SessionDb(ctx: Context) : SQLiteOpenHelper(ctx, "sessions.db", nu
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) createMerges(db)
         if (oldVersion < 3) createCloud(db)
+        if (oldVersion < 4) createUuids(db)  // old history is kept; it joins a UUID once the user assigns one
     }
 
     // All history is kept on the phone for good (nothing is deleted by age), so past weeks and
@@ -303,6 +373,111 @@ object Sessions {
             db(ctx).execSQL("UPDATE sessions SET open=0 WHERE server_id=? AND open=1", arrayOf<Any>(serverId))
     }
 
+    /** Refresh a seen UUID's "last seen" at most this often (the phone checks every few seconds). */
+    private const val SEEN_TOUCH_MS = 10 * 60_000L
+    private val seenAt = HashMap<String, Long>()
+
+    /** Saves the name -> UUID pairs from one ping of the server list. */
+    @Synchronized
+    fun seeUuids(ctx: Context, serverId: String, ids: Map<String, String>, now: Long = System.currentTimeMillis()) {
+        if (ids.isEmpty()) return
+        val db = db(ctx)
+        for ((name, raw) in ids) {
+            val u = cleanUuid(raw) ?: continue
+            if (name.isBlank() || name.length > 32) continue
+            val k = "$serverId|${name.lowercase()}|$u"
+            val prev = seenAt[k]
+            if (prev != null && now - prev < SEEN_TOUCH_MS) continue
+            seenAt[k] = now
+            putSeen(db, serverId, name, u, now, now)
+        }
+    }
+
+    private fun putSeen(db: SQLiteDatabase, serverId: String, name: String, uuid: String, first: Long, last: Long) {
+        db.execSQL(
+            "INSERT OR IGNORE INTO uuid_seen(server_id, name, uuid, first_ms, last_ms) VALUES(?,?,?,?,?)",
+            arrayOf<Any>(serverId, name, uuid, first, last)
+        )
+        db.execSQL(
+            "UPDATE uuid_seen SET first_ms=MIN(first_ms, ?), last_ms=MAX(last_ms, ?) WHERE server_id=? AND name=? AND uuid=?",
+            arrayOf<Any>(first, last, serverId, name, uuid)
+        )
+    }
+
+    private fun book(db: SQLiteDatabase, serverId: String): UuidBook {
+        val seen = mutableListOf<UuidBook.Seen>()
+        db.rawQuery("SELECT name, uuid, first_ms, last_ms FROM uuid_seen WHERE server_id=?", arrayOf(serverId)).use { c ->
+            while (c.moveToNext()) seen.add(UuidBook.Seen(c.getString(0), c.getString(1), c.getLong(2), c.getLong(3)))
+        }
+        val owners = HashMap<String, String>()
+        db.rawQuery("SELECT uuid, member FROM uuid_owner WHERE server_id=?", arrayOf(serverId)).use { c ->
+            while (c.moveToNext()) owners[c.getString(0)] = c.getString(1)
+        }
+        return UuidBook(seen, owners)
+    }
+
+    /**
+     * Who a recorded name is. A name merged by hand goes to that member. Otherwise, a name seen with a
+     * UUID the user assigned goes to that UUID's player. Anything else stays its own member, as before.
+     */
+    private class Who(val book: UuidBook, val alias: Map<String, String>) {
+        fun of(name: String, t: Long): String {
+            alias[name]?.let { return it }
+            val owner = book.uuidAt(name, t)?.let { book.owners[it] }?.ifEmpty { null } ?: return name
+            return alias[owner] ?: owner
+        }
+    }
+
+    private fun who(db: SQLiteDatabase, serverId: String) = Who(book(db, serverId), merges(db, serverId))
+
+    /**
+     * Says [uuid] belongs to the player with in-game name [member] ('' = skip it, don't ask again).
+     * The UUID's earlier owner loses it; the Mojang name is kept only if the UUID stays the same.
+     */
+    @Synchronized
+    fun assignUuid(ctx: Context, serverId: String, uuid: String, member: String) {
+        val db = db(ctx)
+        // (No UPSERT: Android before 11 has an SQLite without it.)
+        db.execSQL("INSERT OR IGNORE INTO uuid_owner(server_id, uuid, member) VALUES(?,?,?)", arrayOf<Any>(serverId, uuid, member))
+        db.execSQL("UPDATE uuid_owner SET member=? WHERE server_id=? AND uuid=?", arrayOf<Any>(member, serverId, uuid))
+    }
+
+    /** Edits a player's UUID: [uuid] null = none. Any UUID the player had before goes back to skipped. */
+    @Synchronized
+    fun setMemberUuid(ctx: Context, serverId: String, m: MemberStats, uuid: String?) {
+        val db = db(ctx)
+        db.beginTransaction()
+        try {
+            if (m.uuid != null && m.uuid != uuid)
+                db.execSQL("UPDATE uuid_owner SET member='' WHERE server_id=? AND uuid=?", arrayOf<Any>(serverId, m.uuid))
+            if (uuid != null) assignUuid(ctx, serverId, uuid, ownerName(m))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** The in-game name a UUID owner row points at for [m]: its key if that is an in-game name, else its first one. */
+    fun ownerName(m: MemberStats): String = if (m.name in m.usernames) m.name else m.usernames.firstOrNull() ?: m.name
+
+    /** Saves the account name Mojang gave for [uuid]. */
+    @Synchronized
+    fun saveAccountName(ctx: Context, serverId: String, uuid: String, name: String, now: Long = System.currentTimeMillis()) {
+        db(ctx).execSQL(
+            "UPDATE uuid_owner SET mojang_name=?, checked_ms=? WHERE server_id=? AND uuid=?",
+            arrayOf<Any>(name, now, serverId, uuid)
+        )
+    }
+
+    /** Every UUID seen on this server, newest first, with its names and current owner (null = none). */
+    @Synchronized
+    fun seenUuids(ctx: Context, serverId: String): List<SeenUuid> = seenList(book(db(ctx), serverId))
+
+    private fun seenList(b: UuidBook): List<SeenUuid> = b.byUuid.map { (u, l) ->
+        SeenUuid(u, l.sortedByDescending { it.last }.map { it.name }.distinctBy { it.lowercase() },
+            l.minOf { it.first }, b.owners[u]?.ifEmpty { null }, u in b.owners)
+    }.sortedByDescending { s -> b.byUuid.getValue(s.uuid).maxOf { it.last } }
+
     /** All recorded history, for a backup file. */
     @Synchronized
     fun exportTables(ctx: Context): JSONObject {
@@ -321,7 +496,22 @@ object Sessions {
         db.rawQuery("SELECT server_id, player, member FROM merges", null).use { c ->
             while (c.moveToNext()) merges.put(JSONArray().put(c.getString(0)).put(c.getString(1)).put(c.getString(2)))
         }
+        val seen = JSONArray()
+        db.rawQuery("SELECT server_id, name, uuid, first_ms, last_ms FROM uuid_seen", null).use { c ->
+            while (c.moveToNext()) seen.put(
+                JSONArray().put(c.getString(0)).put(c.getString(1)).put(c.getString(2)).put(c.getLong(3)).put(c.getLong(4))
+            )
+        }
+        val owners = JSONArray()
+        db.rawQuery("SELECT server_id, uuid, member, mojang_name, checked_ms FROM uuid_owner", null).use { c ->
+            while (c.moveToNext()) owners.put(
+                JSONArray().put(c.getString(0)).put(c.getString(1)).put(c.getString(2))
+                    .put(if (c.isNull(3)) JSONObject.NULL else c.getString(3))
+                    .put(if (c.isNull(4)) JSONObject.NULL else c.getLong(4))
+            )
+        }
         return JSONObject().put("sessions", sessions).put("meta", meta).put("merges", merges)
+            .put("uuidSeen", seen).put("uuidOwners", owners)
     }
 
     /** Replaces all recorded history with the contents of a backup file. */
@@ -331,6 +521,7 @@ object Sessions {
         db.beginTransaction()
         try {
             db.execSQL("DELETE FROM sessions"); db.execSQL("DELETE FROM meta"); db.execSQL("DELETE FROM merges")
+            db.execSQL("DELETE FROM uuid_seen"); db.execSQL("DELETE FROM uuid_owner"); seenAt.clear()
             // Tracker sessions aren't in backups; the next sync downloads them again.
             db.execSQL("DELETE FROM cloud_sessions"); db.execSQL("DELETE FROM cloud_meta")
             val s = o.optJSONArray("sessions") ?: JSONArray()
@@ -352,6 +543,23 @@ object Sessions {
                 db.execSQL(
                     "INSERT OR REPLACE INTO merges(server_id, player, member) VALUES(?,?,?)",
                     arrayOf<Any>(r.getString(0), r.getString(1), r.getString(2))
+                )
+            }
+            // Backups from before UUIDs simply have none.
+            val us = o.optJSONArray("uuidSeen") ?: JSONArray()
+            for (i in 0 until us.length()) {
+                val r = us.getJSONArray(i)
+                val u = cleanUuid(r.optString(2)) ?: continue
+                putSeen(db, r.getString(0), r.getString(1), u, r.getLong(3), r.getLong(4))
+            }
+            val uo = o.optJSONArray("uuidOwners") ?: JSONArray()
+            for (i in 0 until uo.length()) {
+                val r = uo.getJSONArray(i)
+                val u = cleanUuid(r.optString(1)) ?: continue
+                db.execSQL(
+                    "INSERT OR REPLACE INTO uuid_owner(server_id, uuid, member, mojang_name, checked_ms) VALUES(?,?,?,?,?)",
+                    arrayOf<Any?>(r.getString(0), u, r.getString(2),
+                        if (r.isNull(3)) null else r.getString(3), if (r.isNull(4)) null else r.getLong(4))
                 )
             }
             db.setTransactionSuccessful()
@@ -381,6 +589,8 @@ object Sessions {
     fun forget(ctx: Context, serverId: String, address: String?) {
         clear(ctx, serverId, address)
         db(ctx).execSQL("DELETE FROM merges WHERE server_id=?", arrayOf<Any>(serverId))
+        db(ctx).execSQL("DELETE FROM uuid_seen WHERE server_id=?", arrayOf<Any>(serverId))
+        db(ctx).execSQL("DELETE FROM uuid_owner WHERE server_id=?", arrayOf<Any>(serverId))
     }
 
     /** Where the next tracker download starts. Pointing the app at another tracker starts over. */
@@ -465,22 +675,42 @@ object Sessions {
         return m
     }
 
-    /** username -> member name for merged usernames, e.g. to label join/leave alerts. */
+    /**
+     * username -> name to show for its player, when different (merged by hand, a name seen with an
+     * assigned UUID, or a Mojang account name), e.g. to label join/leave alerts. Ignores letter case.
+     */
     @Synchronized
-    fun aliases(ctx: Context, serverId: String): Map<String, String> = merges(db(ctx), serverId)
+    fun aliases(ctx: Context, serverId: String, now: Long = System.currentTimeMillis()): Map<String, String> {
+        val db = db(ctx)
+        val w = who(db, serverId)
+        val account = HashMap<String, String>() // member -> Mojang name
+        db.rawQuery("SELECT member, mojang_name FROM uuid_owner WHERE server_id=? AND mojang_name IS NOT NULL", arrayOf(serverId)).use { c ->
+            while (c.moveToNext()) if (c.getString(0).isNotEmpty()) account[w.of(c.getString(0), now)] = c.getString(1)
+        }
+        val out = java.util.TreeMap<String, String>(String.CASE_INSENSITIVE_ORDER)
+        for (n in w.alias.keys + w.book.byUuid.values.flatten().map { it.name } + w.book.owners.values) {
+            if (n.isEmpty()) continue
+            val m = w.of(n, now)
+            val shown = account[m] ?: m
+            if (!shown.equals(n, ignoreCase = true)) out[n] = shown
+        }
+        return out
+    }
 
     /** Member names currently in use and the usernames behind each one. */
     private fun groups(db: SQLiteDatabase, serverId: String, address: String?): Map<String, Set<String>> {
-        val alias = merges(db, serverId)
+        val w = who(db, serverId)
         val g = HashMap<String, MutableSet<String>>()
-        db.rawQuery("SELECT DISTINCT player FROM sessions WHERE server_id=?", arrayOf(serverId)).use { c ->
+        db.rawQuery("SELECT player, MIN(start_ms), MAX(start_ms) FROM sessions WHERE server_id=? GROUP BY player", arrayOf(serverId)).use { c ->
             while (c.moveToNext()) {
                 val p = c.getString(0)
-                g.getOrPut(alias[p] ?: p) { mutableSetOf() }.add(p)
+                // A name that passed from one player to another belongs to both.
+                g.getOrPut(w.of(p, c.getLong(1))) { mutableSetOf() }.add(p)
+                g.getOrPut(w.of(p, c.getLong(2))) { mutableSetOf() }.add(p)
             }
         }
-        for ((p, _) in cloudRows(db, address)) g.getOrPut(alias[p] ?: p) { mutableSetOf() }.add(p)
-        for ((p, m) in alias) g.getOrPut(m) { mutableSetOf() }.add(p)
+        for ((p, s) in cloudRows(db, address)) g.getOrPut(w.of(p, s[0])) { mutableSetOf() }.add(p)
+        for ((p, m) in w.alias) g.getOrPut(m) { mutableSetOf() }.add(p)
         return g
     }
 
@@ -528,8 +758,9 @@ object Sessions {
     fun history(ctx: Context, serverId: String, now: Long = System.currentTimeMillis()): History {
         val db = db(ctx)
         val gap = gapMs(ctx)
-        val alias = merges(db, serverId)
         val address = addressOf(ctx, serverId)
+        val w = who(db, serverId)
+        val alias = w.alias
         // Cloudflare is the source of truth up to its last check of this server. The phone's own
         // "still open" only counts when it is newer than that (e.g. someone joined a minute ago).
         val cloudAt = cloudCheckedAt(ctx, db, address)
@@ -541,7 +772,7 @@ object Sessions {
         ).use { c ->
             while (c.moveToNext()) {
                 val p = c.getString(0)
-                val m = alias[p] ?: p
+                val m = w.of(p, c.getLong(1))
                 names.getOrPut(m) { mutableSetOf() }.add(p)
                 val end = c.getLong(2)
                 // Last seen by the phone before the tracker's latest check: the phone has no say on
@@ -555,7 +786,7 @@ object Sessions {
         // the fold below counts it once.
         val cloudOpen = HashSet<String>() // members the tracker says are online right now
         for ((p, s) in cloudRows(db, address)) {
-            val m = alias[p] ?: p
+            val m = w.of(p, s[0])
             names.getOrPut(m) { mutableSetOf() }.add(p)
             rows.getOrPut(m) { mutableListOf() }.add(longArrayOf(s[0], s[1], s[2], 1L))
             if (s[2] == 1L && now - s[1] <= gap) cloudOpen.add(m)
@@ -583,6 +814,13 @@ object Sessions {
             // Only the latest session can still be going.
             for (i in 0 until out.size - 1) out[i][2] = 0L
             e.setValue(out)
+        }
+        val manual = alias.values.toSet()
+        // The UUID the user gave each player, and its Mojang name: uuid, name, checked at.
+        val ids = HashMap<String, Triple<String, String?, Long?>>()
+        db.rawQuery("SELECT uuid, member, mojang_name, checked_ms FROM uuid_owner WHERE server_id=? AND member != ''", arrayOf(serverId)).use { c ->
+            while (c.moveToNext()) ids.putIfAbsent(w.of(c.getString(1), now),
+                Triple(c.getString(0), if (c.isNull(2)) null else c.getString(2), if (c.isNull(3)) null else c.getLong(3)))
         }
         var minStart = Long.MAX_VALUE
         var total = 0
@@ -648,7 +886,8 @@ object Sessions {
             }
             val last = list.last()
             MemberStats(
-                name, names[name]!!.sortedWith(String.CASE_INSENSITIVE_ORDER), sessionStarts.size, totalMs,
+                name, names[name]!!.sortedWith(String.CASE_INSENSITIVE_ORDER), name in manual,
+                ids[name]?.first, ids[name]?.second, ids[name]?.third, sessionStarts.size, totalMs,
                 sessionStarts.last(), last[1],
                 last[2] == 1L && now - last[1] <= gap,
                 hours, if (best >= 0) best else null, maxOf(daily.count { it.value > 0 }, 1),
@@ -656,6 +895,6 @@ object Sessions {
                 if (cloudAt == null) null else name in cloudOpen,
             )
         }.sortedWith(compareByDescending<MemberStats> { it.online }.thenByDescending { it.lastEnd })
-        return History(if (minStart == Long.MAX_VALUE) null else minStart, total, members)
+        return History(if (minStart == Long.MAX_VALUE) null else minStart, total, members, seenList(w.book))
     }
 }
