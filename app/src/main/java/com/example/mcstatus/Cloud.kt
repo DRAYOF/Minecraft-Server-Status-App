@@ -74,7 +74,8 @@ object Cloud {
             .putInt("max", r.optInt("maxServers", 2)).putInt("limit", r.optInt("dailyLimit", 0))
             .putInt("used", r.optInt("usedToday", 0)).putBoolean("paused", r.optBoolean("paused"))
             .putInt("ver", r.optInt("ver", 0))
-            .putString("forced", (r.optJSONObject("settings") ?: JSONObject()).toString()).apply()
+            .putString("forced", (r.optJSONObject("settings") ?: JSONObject()).toString())
+            .apply { r.optJSONArray("credits")?.let { putString("credits", it.toString()) } }.apply()
     }
 
     /** A setting the owner set for this phone (sync, chatSpeed, chatIdle), or null if the phone chooses. */

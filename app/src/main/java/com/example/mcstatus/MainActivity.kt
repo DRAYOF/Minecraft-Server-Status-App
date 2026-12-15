@@ -697,6 +697,8 @@ fun SettingsScreen(onBack: () -> Unit) {
     // Cloudflare-only options (Game chat, Cloud only in Battery Saver) show only once the tracker has synced.
     var cloudOn by remember { mutableStateOf(Cloud.synced(ctx)) }
     var confirmDisconnect by remember { mutableStateOf(false) }
+    var showCredits by remember { mutableStateOf(false) }
+    if (showCredits) { CreditsScreen { showCredits = false }; return }
     fun ignoring() = (ctx.getSystemService(Context.POWER_SERVICE) as PowerManager)
         .isIgnoringBatteryOptimizations(ctx.packageName)
     var unrestricted by remember { mutableStateOf(ignoring()) }
@@ -809,7 +811,7 @@ fun SettingsScreen(onBack: () -> Unit) {
         Panel {
             Text("Colour", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(Gap.Block))
-            AccentPicker()
+            AccentPicker { showCredits = true }
         }
 
         Panel {
@@ -1117,16 +1119,16 @@ private fun UsageBody(u: CloudUsage, pct: Int) {
 
 /** Five preset accent colours as round swatches; the chosen one has a white ring. */
 @Composable
-fun AccentPicker() {
+fun AccentPicker(onSecret: () -> Unit = {}) {
     val ctx = LocalContext.current
-    val sel = Accent.index.intValue
+    val sel = if (Accent.custom.value != null) -1 else Accent.index.intValue // credits colour: no preset ringed
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
         Accent.presets.forEachIndexed { i, (name, c) ->
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Box(
                     Modifier.size(44.dp).clip(RoundedCornerShape(22.dp))
                         .border(2.dp, if (i == sel) White else Color.Transparent, RoundedCornerShape(22.dp))
-                        .clickable { Accent.set(ctx, i) }
+                        .clickable { Accent.set(ctx, i); if (Credits.tap(i)) onSecret() }
                         .padding(5.dp).background(c, RoundedCornerShape(17.dp))
                 )
                 Text(name, Modifier.padding(top = Gap.Line), fontSize = 11.sp, color = if (i == sel) White else Dim)

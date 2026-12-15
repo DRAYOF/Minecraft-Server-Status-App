@@ -12,7 +12,7 @@ android {
         targetSdk = 34
         // Raise versionCode for every new version: Android only installs an update over the
         // old app when the number is the same or higher.
-        versionCode = 28
+        versionCode = 29
         versionName = "2.4.1"
     }
     // Every build must be signed with the SAME key, or Android refuses to install it over the

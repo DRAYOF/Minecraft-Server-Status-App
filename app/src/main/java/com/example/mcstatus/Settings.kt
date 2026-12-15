@@ -122,14 +122,26 @@ object Accent {
         "Purple" to Color(0xFFB388FF),
     )
     val index = mutableIntStateOf(0)
+    /** A colour picked on the hidden credits page (ARGB), or null to use the preset. */
+    val custom = mutableStateOf<Long?>(null)
 
-    val color: Color get() = presets[index.intValue.coerceIn(0, presets.lastIndex)].second
+    val color: Color get() = custom.value?.let { Color(it) } ?: presets[index.intValue.coerceIn(0, presets.lastIndex)].second
     /** The accent a few shades darker, for warnings. */
     val warning: Color get() = lerp(color, Color.Black, 0.35f)
 
-    fun init(ctx: Context) { index.intValue = ctx.getSharedPreferences("mc", 0).getInt("accent", 0) }
+    fun init(ctx: Context) {
+        val p = ctx.getSharedPreferences("mc", 0)
+        index.intValue = p.getInt("accent", 0)
+        custom.value = if (p.contains("accent_hex")) p.getLong("accent_hex", 0L) else null
+    }
     fun set(ctx: Context, i: Int) {
         index.intValue = i
-        ctx.getSharedPreferences("mc", 0).edit().putInt("accent", i).apply()
+        custom.value = null
+        ctx.getSharedPreferences("mc", 0).edit().putInt("accent", i).remove("accent_hex").apply()
+    }
+    /** Uses a credits-page colour as the accent until a preset is picked again. */
+    fun setCustom(ctx: Context, argb: Long) {
+        custom.value = argb
+        ctx.getSharedPreferences("mc", 0).edit().putLong("accent_hex", argb).apply()
     }
 }

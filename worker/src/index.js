@@ -27,6 +27,7 @@
 //   POST   /api/admin/invites        -> admin: {"note","level","maxServers","dailyLimit"} -> a new one-time code (7 days)
 //   DELETE /api/admin/invites/CODE   -> admin: cancel an unused code
 //   POST   /api/admin/devices/ID     -> admin (PATCH also works): {"name","level","maxServers","dailyLimit","paused","resetCount"}
+//   POST   /api/admin/credits        -> admin: {"items":[{"color":"#RRGGBB","name","role","note"}]} credits page (write only, sent with sync)
 //   DELETE /api/admin/devices/ID     -> admin: revoke a phone (its key stops working, its servers are dropped)
 import { connect } from "cloudflare:sockets";
 import { DurableObject } from "cloudflare:workers";
@@ -69,6 +70,15 @@ const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
  * Settings the owner can set on a phone, and the values allowed. Anything else is dropped.
  * sync = minutes between tracker syncs, chatSpeed = seconds between chat checks, chatIdle = minutes (0 = never).
  */
+const CREDITS_MAX = 20; // colours on the hidden credits page
+
+/** "#RRGGBB" in upper case from "rrggbb" / "#rgb" / "#RRGGBB", or null. */
+export function cleanHex(raw) {
+  let h = String(raw || "").trim().replace(/^#/, "");
+  if (/^[0-9a-fA-F]{3}$/.test(h)) h = h.split("").map((c) => c + c).join("");
+  return /^[0-9a-fA-F]{6}$/.test(h) ? "#" + h.toUpperCase() : null;
+}
+
 const PUSHABLE = { sync: [1, 2, 5, 10, 15], chatSpeed: [1, 2, 3, 5], chatIdle: [0, 5, 10, 30] };
 
 /** Settings JSON to store, or null when the phone chooses everything. */
@@ -286,6 +296,8 @@ export class Tracker extends DurableObject {
     if (!dcols.includes("push")) this.sql.exec("ALTER TABLE devices ADD COLUMN push TEXT");
     if (!dcols.includes("ver")) this.sql.exec("ALTER TABLE devices ADD COLUMN ver INTEGER NOT NULL DEFAULT 1");
     if (!dcols.includes("acked")) this.sql.exec("ALTER TABLE devices ADD COLUMN acked INTEGER NOT NULL DEFAULT 0");
+    // v6: credits easter egg: colours the owner adds (hex), each credited to a person. Same for every phone.
+    this.sql.exec("CREATE TABLE IF NOT EXISTS credits (pos INTEGER PRIMARY KEY, color TEXT NOT NULL, name TEXT NOT NULL, role TEXT, note TEXT)");
     // First start with v4: the servers watched so far are the owner's.
     if (!this.sql.exec("SELECT COUNT(*) AS n FROM device_servers").one().n)
       this.sql.exec("INSERT OR IGNORE INTO device_servers(device, address) SELECT ?, address FROM servers", OWNER);
@@ -350,6 +362,31 @@ export class Tracker extends DurableObject {
     };
   }
 
+  /** Credits for the hidden page, sent with access (only when something changed). */
+  credits() {
+    return this.sql.exec("SELECT color, name, role, note FROM credits ORDER BY pos").toArray();
+  }
+
+  /**
+   * Replaces the credits: [{color "#RRGGBB", name, role, note}], in page order. Write only (never read back by
+   * the dashboard). Every phone's change number goes up, so each phone gets them once on its next sync.
+   */
+  setCredits(items, now) {
+    this.bump(now);
+    this.sql.exec("DELETE FROM credits");
+    let pos = 0;
+    for (const it of Array.isArray(items) ? items.slice(0, CREDITS_MAX) : []) {
+      const color = cleanHex(it && it.color);
+      const name = String((it && it.name) || "").trim().slice(0, 40);
+      if (!color || !name) continue;
+      const text = (k, n) => String((it && it[k]) || "").trim().slice(0, n) || null;
+      this.sql.exec("INSERT INTO credits(pos, color, name, role, note) VALUES(?,?,?,?,?)",
+        pos++, color, name, text("role", 60), text("note", 160));
+    }
+    this.sql.exec("UPDATE devices SET ver = ver + 1");
+    return { ok: true };
+  }
+
   /**
    * One call per request from a phone, so checking its key costs no extra request.
    * op: me, servers (args = address list), sessions (args = cursor), usage, chatGet (args = {after, fast, every}),
@@ -375,7 +412,7 @@ export class Tracker extends DurableObject {
       const r = this.sessions(args.cursor, this.serversOf(d.id), true);
       // Owner changed something since this phone last synced: hand over the new access and settings once.
       const have = Number(args.ver) || 0;
-      if (have !== (d.ver || 1)) r.access = Tracker.me(d, used);
+      if (have !== (d.ver || 1)) r.access = { ...Tracker.me(d, used), credits: this.credits() };
       else if (have !== d.acked) this.sql.exec("UPDATE devices SET acked=? WHERE id=?", have, d.id);
       return r;
     }
@@ -411,7 +448,7 @@ export class Tracker extends DurableObject {
       id, keyHash, inv.note || String(name || "").slice(0, 40) || "Phone", inv.level, inv.max_servers, inv.daily_limit, now, now, app || null);
     this.sql.exec("UPDATE invites SET used=?, device=? WHERE code=?", now, id, inv.code);
     const d = this.sql.exec("SELECT * FROM devices WHERE id=?", id).one();
-    return { ok: true, ...Tracker.me(d, 0) };
+    return { ok: true, ...Tracker.me(d, 0), credits: this.credits() };
   }
 
   // ---------- owner's dashboard (ADMIN secret) ----------
@@ -819,6 +856,7 @@ export default {
       const edit = req.method === "PATCH" || req.method === "POST"; // POST too: Android's HttpURLConnection can't send PATCH
       if (path === "/api/admin" && req.method === "GET") return reply(await stub(env).adminList(now));
       if (path === "/api/admin/invites" && req.method === "POST") return reply(await stub(env).createInvite(body, now));
+      if (path === "/api/admin/credits" && req.method === "POST") return reply(await stub(env).setCredits(body.items, now));
       const m = path.match(/^\/api\/admin\/(invites|devices)\/([A-Za-z0-9_-]{1,40})$/);
       if (m && m[1] === "invites" && req.method === "DELETE") return reply(await stub(env).cancelInvite(m[2], now));
       if (m && m[1] === "devices" && edit) return reply(await stub(env).editDevice(m[2], body, now));
