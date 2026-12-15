@@ -1,6 +1,7 @@
 name: Deploy playtime tracker
 # Deploys the Cloudflare Worker in /worker. Runs when worker files change on main, or by hand
-# (Actions > Deploy playtime tracker > Run workflow). Needs three repository secrets, see README.
+# (Actions > Deploy playtime tracker > Run workflow). Needs three repository secrets, see README,
+# plus MC_ADMIN_PASSWORD (16+ characters) for the Access Dashboard app.
 on:
   workflow_dispatch:
   push:
@@ -20,11 +21,14 @@ jobs:
           CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           TRACKER_TOKEN: ${{ secrets.MC_TRACKER_TOKEN }}
+          ADMIN_PW: ${{ secrets.MC_ADMIN_PASSWORD }}
         run: |
           ok=1
           [ -n "$CF_TOKEN" ] || { echo "::error::Add the CLOUDFLARE_API_TOKEN repository secret (see README, 'Playtime tracker')."; ok=0; }
           [ -n "$CF_ACCOUNT" ] || { echo "::error::Add the CLOUDFLARE_ACCOUNT_ID repository secret (see README, 'Playtime tracker')."; ok=0; }
           [ ${#TRACKER_TOKEN} -ge 16 ] || { echo "::error::Add the MC_TRACKER_TOKEN repository secret, at least 16 characters (see README, 'Playtime tracker')."; ok=0; }
+          [ ${#ADMIN_PW} -ge 16 ] || { echo "::error::Add the MC_ADMIN_PASSWORD repository secret, at least 16 characters, different from MC_TRACKER_TOKEN (see README, 'Access codes')."; ok=0; }
+          [ "$ADMIN_PW" != "$TRACKER_TOKEN" ] || { echo "::error::MC_ADMIN_PASSWORD must be different from MC_TRACKER_TOKEN."; ok=0; }
           [ $ok = 1 ]
       - uses: cloudflare/wrangler-action@v4
         with:
@@ -34,5 +38,7 @@ jobs:
           wranglerVersion: "4"
           secrets: |
             TOKEN
+            ADMIN
         env:
           TOKEN: ${{ secrets.MC_TRACKER_TOKEN }}
+          ADMIN: ${{ secrets.MC_ADMIN_PASSWORD }}
