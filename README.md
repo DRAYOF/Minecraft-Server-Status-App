@@ -167,6 +167,9 @@ It only works while Minecraft is open on your PC and joined to the server. The C
 5. Join the server. Open the app > **Chat**.
 
 Replying needs both `allowreply true` on the PC and level **Full** in the dashboard.
+Each user's chat is separate: an app only shows the chat its own user's mod shares, and only sends through that mod.
+The tracker owner can read a user's shared chat, send through their mod, and override `allowread` / `allowreply`
+from the dashboard; the mod always tells the player in chat when that happens.
 The tracker keeps the newest 500 lines. Single-player chat is never sent. Settings and the key are saved in
 `.minecraft/config/mcstatus-chat.json`; never share or commit it. If the key leaks, remove the mod in the
 dashboard and link again with a new code. Pasting a code into that file as `"access_code"` still works too.
