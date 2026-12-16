@@ -158,15 +158,16 @@ It only works while Minecraft is open on your PC and joined to the server. The C
    **Full** = it also sends replies from the app).
 2. Download the mod: Actions > **Build chat mod** > latest run > Artifacts > `MC-Status-Chat-Mod-vX.Y` (a zip with `MC-Status-Chat-Mod-vX.Y.jar`, same version as the app).
 3. Install Fabric Loader for 26.3, then put the `.jar` and **Fabric API** (for 26.3) into `.minecraft/mods`.
-4. Start Minecraft once. It creates `.minecraft/config/mcstatus-chat.json`. Paste the code into it:
-   ```json
-   { "enabled": true, "allow_send": true, "url": "https://mc-status-tracker.NAME.workers.dev", "access_code": "ABCD-EFGH-JKLM" }
-   ```
-   No restart needed: within 10 seconds the mod swaps the code for its own key, saves it as `"key"` and clears
-   the code. The dashboard shows it on that user's page, where you can remove just the mod, or the whole user.
-5. Join the server. Open the app > **Chat**. Leave `allow_send` false for read-only.
+4. Start Minecraft, then in game type (these commands stay on your PC, nothing goes to the server):
+   - `/mcserverstatus key ABCD-EFGH-JKLM`: links this PC with your access code. The mod swaps it for its own key.
+     The dashboard then shows it on that user's page, where you can remove just the mod, or the whole user.
+   - `/mcserverstatus allowread true|false`: share the chat you see with the app (on by default).
+   - `/mcserverstatus allowreply true|false`: let the app send chat and `/commands` as you (off by default).
+   - `/mcserverstatus`: shows whether it's linked and what's on.
+5. Join the server. Open the app > **Chat**.
 
-Sending in game needs both `allow_send: true` on the PC and level **Full** in the dashboard.
-The tracker keeps the newest 500 lines. Single-player chat is never sent. The key stays only in that config
-file on your PC; never share or commit it. If it leaks, revoke it in the dashboard and use a new code.
+Replying needs both `allowreply true` on the PC and level **Full** in the dashboard.
+The tracker keeps the newest 500 lines. Single-player chat is never sent. Settings and the key are saved in
+`.minecraft/config/mcstatus-chat.json`; never share or commit it. If the key leaks, remove the mod in the
+dashboard and link again with a new code. Pasting a code into that file as `"access_code"` still works too.
 Older configs with `"token"` keep working until a code is used (the token is then removed from the file).
