@@ -36,6 +36,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -46,8 +47,11 @@ import java.util.UUID
 
 private val Black = Color(0xFF000000)
 private val White = Color(0xFFFFFFFF)
-internal val PanelColor = Color(0xFF111111)
-private val LineColor = Color(0xFF2E2E2E)
+/** Panels and lines pick up a faint tint of the colour when a credits-page colour is in use. */
+internal val PanelColor: Color get() = if (Accent.tribute) lerp(Color(0xFF111111), Accent.color, 0.07f) else Color(0xFF111111)
+private val LineColor: Color get() = if (Accent.tribute) lerp(Color(0xFF2E2E2E), Accent.color, 0.4f) else Color(0xFF2E2E2E)
+/** Screen headings: the colour when a credits-page colour is in use, else plain white. */
+internal val HeadingColor: Color get() = if (Accent.tribute) Accent.color else White
 private val Dim = Color(0xFF9A9A9A)
 /** The one accent colour (picked in Settings): "someone is online", the header and the player cards. */
 internal val OnlineGreen: Color get() = Accent.color
@@ -72,9 +76,13 @@ internal object Gap {
     val Row = 56.dp
 }
 
+/**
+ * Black and white with one accent. With a credits-page colour, the "white" controls (filled buttons, picked
+ * choices, switches, text buttons, sliders, text cursor) take that colour too.
+ */
 private fun bwScheme(warning: Color) = darkColorScheme(
-    primary = White, onPrimary = Black,
-    secondary = White, onSecondary = Black,
+    primary = if (Accent.tribute) Accent.color else White, onPrimary = if (Accent.tribute) Accent.ink else Black,
+    secondary = if (Accent.tribute) Accent.color else White, onSecondary = if (Accent.tribute) Accent.ink else Black,
     background = Black, onBackground = White,
     surface = Black, onSurface = White,
     surfaceVariant = Color(0xFF2A2A2A), onSurfaceVariant = Dim,
@@ -133,7 +141,12 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             MaterialTheme(colorScheme = bwScheme(Accent.warning)) {
-                Surface(Modifier.fillMaxSize(), color = Black) { App() }
+                Surface(Modifier.fillMaxSize(), color = Black) {
+                    Box(Modifier.fillMaxSize()) {
+                        App()
+                        CreditReveal() // the credits animation, drawn over everything (whole screen, bars too)
+                    }
+                }
             }
         }
     }
@@ -315,7 +328,7 @@ fun App() {
             LeaderboardScreen(sel, histTick) { boardFor = null }
         } else if (sel == null) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("SERVERS", style = MaterialTheme.typography.titleMedium, letterSpacing = 3.sp)
+                Text("SERVERS", style = MaterialTheme.typography.titleMedium, letterSpacing = 3.sp, color = HeadingColor)
                 Spacer(Modifier.weight(1f))
                 OutlinedButton(
                     onClick = { dialogServer = null; dialogOpen = true },
@@ -757,7 +770,7 @@ fun SettingsScreen(onBack: () -> Unit) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("‹ Back") }
         }
-        Text("SETTINGS", style = MaterialTheme.typography.titleMedium, letterSpacing = 3.sp)
+        Text("SETTINGS", style = MaterialTheme.typography.titleMedium, letterSpacing = 3.sp, color = HeadingColor)
 
         if (cloudOn) {
             val usage by produceState<Pair<Boolean, CloudUsage?>>(false to null, cloudOn) {
@@ -1122,6 +1135,8 @@ private fun UsageBody(u: CloudUsage, pct: Int) {
 fun AccentPicker(onSecret: () -> Unit = {}) {
     val ctx = LocalContext.current
     val sel = if (Accent.custom.value != null) -1 else Accent.index.intValue // credits colour: no preset ringed
+    // A credits-page colour in use shows as a sixth, ringed swatch with the person's name.
+    val tribute = Accent.custom.value?.let { argb -> Credits.load(ctx).firstOrNull { it.argb == argb } ?: Credit(argb, "Tribute", null, null) }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
         Accent.presets.forEachIndexed { i, (name, c) ->
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1132,6 +1147,17 @@ fun AccentPicker(onSecret: () -> Unit = {}) {
                         .padding(5.dp).background(c, RoundedCornerShape(17.dp))
                 )
                 Text(name, Modifier.padding(top = Gap.Line), fontSize = 11.sp, color = if (i == sel) White else Dim)
+            }
+        }
+        tribute?.let { t ->
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(
+                    Modifier.size(44.dp).clip(RoundedCornerShape(22.dp))
+                        .border(2.dp, White, RoundedCornerShape(22.dp))
+                        .padding(5.dp).background(t.color, RoundedCornerShape(17.dp))
+                )
+                Text(t.name, Modifier.padding(top = Gap.Line).widthIn(max = 56.dp), fontSize = 11.sp, color = White,
+                    maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
             }
         }
     }

@@ -5,6 +5,12 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.mojang.authlib.GameProfile;
+import com.mojang.brigadier.arguments.BoolArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.context.CommandContext;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
+import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
@@ -40,7 +46,11 @@ import java.util.regex.Pattern;
  * (and the owner allowed sending in the dashboard), chat lines and /commands typed in the app are
  * sent in game as you (one every 3 s at most). Nothing else is ever done in game: no movement, no clicking.
  *
- * Access: paste your access code (the same one used in the MC Status app) into access_code. The mod swaps
+ * In game: /mcserverstatus shows the status, /mcserverstatus key CODE links this PC, and
+ * /mcserverstatus allowread|allowreply true|false turn sharing chat and replying from the app on or off.
+ * These commands run only on your PC; nothing is sent to the Minecraft server.
+ *
+ * Access: type your access code (the same one used in the MC Status app) with /mcserverstatus key. The mod swaps
  * it for its own key (saved as "key"), and the code is cleared. Phone and mod show as one user in the
  * dashboard, which can pause the user or remove just this mod at any time. No tracker token or password is kept on the PC.
  */
@@ -54,6 +64,7 @@ public final class ChatBridge implements ClientModInitializer {
 	private static final long NORMAL_MS = 3_000;         // new chat lines, or sending allowed: every 3 s
 	private static final long SEND_EVERY_MS = 3_000;     // at most one app message sent in game every 3 s
 	private static final long HEARTBEAT_MS = 30_000;     // tell the app "game still open" this often
+	private static final long QUIET_MS = 300_000;        // both switches off: check in every 5 min only (owner overrides)
 	private static final int MAX_QUEUE = 300;            // drop the oldest lines if the tracker is unreachable for long
 	private static final int MAX_BATCH = 50;             // the tracker takes at most 50 lines per call
 	private static final int MAX_TEXT = 1024;
@@ -63,8 +74,13 @@ public final class ChatBridge implements ClientModInitializer {
 	/** Settings file: .minecraft/config/mcstatus-chat.json */
 	static final class Config {
 		boolean enabled = true;
-		/** Let the app send chat and /commands as you. Off unless you turn it on here. */
+		/** Share the chat you see with the app (/mcserverstatus allowread). */
+		boolean allow_read = true;
+		/** Let the app send chat and /commands as you (/mcserverstatus allowreply). Off unless you turn it on. */
 		boolean allow_send = false;
+		/** The tracker owner's overrides (from their dashboard), null = your own switch above decides. Set by the mod. */
+		Boolean owner_read = null;
+		Boolean owner_reply = null;
 		String url = DEFAULT_URL;
 		/** Paste your access code here (the same one as in the app; it works once in each). Cleared once used. */
 		String access_code = "";
@@ -94,17 +110,25 @@ public final class ChatBridge implements ClientModInitializer {
 		@Override protected boolean removeEldestEntry(java.util.Map.Entry<Long, Boolean> e) { return size() > 200; }
 	});
 	private boolean warned;
+	private ScheduledExecutorService loop;
 	private long lastConfigCheck;
 
 	@Override
 	public void onInitializeClient() {
 		config = loadConfig();
-		if (!config.enabled) {
+		ClientCommandRegistrationCallback.EVENT.register((dispatcher, buildContext) -> dispatcher.register(
+			ClientCommands.literal("mcserverstatus")
+				.executes(this::cmdStatus)
+				.then(ClientCommands.literal("allowread")
+					.then(ClientCommands.argument("on", BoolArgumentType.bool()).executes(c -> cmdAllow(c, true))))
+				.then(ClientCommands.literal("allowreply")
+					.then(ClientCommands.argument("on", BoolArgumentType.bool()).executes(c -> cmdAllow(c, false))))
+				.then(ClientCommands.literal("key")
+					.then(ClientCommands.argument("code", StringArgumentType.greedyString()).executes(this::cmdKey)))));
+		if (!config.enabled)   // still listens for /mcserverstatus, which turns it back on
 			LOG.info("MC Status chat bridge is turned off in config/mcstatus-chat.json");
-			return;
-		}
-		if (blank(config.key) && blank(config.access_code) && blank(config.token))
-			LOG.info("MC Status chat bridge: paste an access code from the dashboard into config/mcstatus-chat.json (access_code)");
+		else if (blank(config.key) && blank(config.access_code) && blank(config.token))
+			LOG.info("MC Status chat bridge: in game, type /mcserverstatus key followed by your access code");
 
 		ClientPlayConnectionEvents.JOIN.register((listener, sender, client) -> {
 			ServerData data = client.getCurrentServer();
@@ -124,18 +148,18 @@ public final class ChatBridge implements ClientModInitializer {
 			if (!overlay) add(message, null);                // skip action-bar text
 		});
 
-		ScheduledExecutorService loop = Executors.newSingleThreadScheduledExecutor(r -> {
+		loop = Executors.newSingleThreadScheduledExecutor(r -> {
 			Thread t = new Thread(r, "mcstatus-chat");
 			t.setDaemon(true);
 			return t;
 		});
 		loop.scheduleWithFixedDelay(this::tick, TICK_MS, TICK_MS, TimeUnit.MILLISECONDS);
-		LOG.info("MC Status chat bridge on ({}), sending to {}",
-			config.allow_send ? "app can send chat and commands" : "read-only", stripSlash(config.url));
+		if (config.enabled) LOG.info("MC Status chat bridge on (read {}, reply {}), sending to {}",
+			onOff(config.allow_read), onOff(config.allow_send), stripSlash(config.url));
 	}
 
 	private void add(Component message, GameProfile sender) {
-		if (server == null) return;
+		if (server == null || !config.enabled || !readOn()) return;
 		String text = LEGACY_CODES.matcher(message.getString()).replaceAll("").strip();
 		if (text.isEmpty()) return;
 		if (text.length() > MAX_TEXT) text = text.substring(0, MAX_TEXT);
@@ -146,16 +170,19 @@ public final class ChatBridge implements ClientModInitializer {
 	/** Runs every 2 s on a background thread, never on the game thread. */
 	private void tick() {
 		try {
+			if (!config.enabled) return;
 			if (!connected()) return;
+			boolean quiet = !readOn() && !replyOn();   // both off: only a rare check-in, for the owner's overrides
 			boolean left = leftServer;
 			String sv = server;
 			long now = System.currentTimeMillis();
 			long since = now - lastSent;
 			boolean due;
-			if (left || !done.isEmpty()) due = since >= FAST_MS - 100;
+			if (quiet) due = since >= QUIET_MS;
+			else if (left || !done.isEmpty()) due = since >= FAST_MS - 100;
 			else if (sv == null) due = !queue.isEmpty() && since >= NORMAL_MS;
 			else if (watching) due = since >= watchEvery - 100;              // Chat screen open: the app's speed
-			else if (!queue.isEmpty() || config.allow_send) due = since >= NORMAL_MS - 100;
+			else if (!queue.isEmpty() || replyOn()) due = since >= NORMAL_MS - 100;
 			else due = since >= HEARTBEAT_MS;
 			if (!due) return;
 			lastSent = now;   // also on failure, so an unreachable tracker isn't hammered
@@ -236,6 +263,9 @@ public final class ChatBridge implements ClientModInitializer {
 			config.key = fresh.key;
 			if (!blank(fresh.url)) config.url = fresh.url;
 			config.allow_send = fresh.allow_send;
+			config.allow_read = fresh.allow_read;
+			config.owner_read = fresh.owner_read;
+			config.owner_reply = fresh.owner_reply;
 		}
 		if (!blank(config.key)) return true;
 		if (blank(config.access_code)) return !blank(config.token);
@@ -244,10 +274,22 @@ public final class ChatBridge implements ClientModInitializer {
 
 	private String credential() { return !blank(config.key) ? config.key : config.token; }
 
-	/** Swaps the one-time access code for this PC's own key, saves the key and clears the code (and old token). */
+	/** Swaps the code pasted into the config file (older way) for a key. */
 	private boolean redeem() throws IOException, InterruptedException {
+		String why = redeemCode(config.access_code);
+		if (why == null) return true;
+		warnOnce("the access code didn't work: " + why);
+		return !blank(config.token);
+	}
+
+	/**
+	 * Swaps a one-time access code for this PC's own key, saves the key and clears the code (and old token).
+	 * Returns null when it worked, else why not, in plain words. Runs on the mod's own thread.
+	 * The old key (if any) is only replaced once the new code worked.
+	 */
+	private String redeemCode(String code) throws IOException, InterruptedException {
 		JsonObject body = new JsonObject();
-		body.addProperty("code", config.access_code.strip());
+		body.addProperty("code", code.strip());
 		body.addProperty("client", "mod");
 		String version = FabricLoader.getInstance().getModContainer("mcstatus-chat")
 			.map(m -> m.getMetadata().getVersion().getFriendlyString()).orElse("");
@@ -266,16 +308,124 @@ public final class ChatBridge implements ClientModInitializer {
 			config.token = null;
 			saveConfig(config);
 			warned = false;
+			lastSendAllowed = r.has("send") && r.get("send").getAsBoolean();
 			LOG.info("MC Status chat bridge: access code accepted ({}). This PC now has its own key.",
-				r.has("send") && r.get("send").getAsBoolean() ? "can read and send" : "chat only, no sending");
-			return true;
+				lastSendAllowed ? "can read and send" : "chat only, no sending");
+			return null;
 		}
 		if (res.statusCode() == 403) {                 // bad, used or expired code: don't keep trying it
 			config.access_code = "";
 			saveConfig(config);
 		}
-		warnOnce("the access code didn't work: " + errorOf(res.body()));
-		return !blank(config.token);
+		String why = errorOf(res.body());
+		return why.isBlank() ? "the tracker answered " + res.statusCode() : why;
+	}
+
+	private volatile boolean lastSendAllowed;
+
+	// ---------- /mcserverstatus (runs on the game thread; changes are done on the mod's own thread) ----------
+
+	private static Component msg(String text) {
+		return Component.literal("[MC Status] " + text);
+	}
+
+	private int cmdStatus(CommandContext<FabricClientCommandSource> c) {
+		FabricClientCommandSource src = c.getSource();
+		loop.execute(() -> {
+			boolean linked = !blank(config.key);
+			String text = (linked ? "Linked to the tracker." : !blank(config.token) ? "Using the old tracker token." :
+				"Not linked. Type /mcserverstatus key YOUR-CODE") +
+				" Read: " + onOff(readOn()) + (config.owner_read != null ? " (set by the tracker owner)" : "") +
+				". Reply: " + onOff(replyOn()) + (config.owner_reply != null ? " (set by the tracker owner)" : "") + ".";
+			Minecraft.getInstance().execute(() -> src.sendFeedback(msg(text)));
+		});
+		return 1;
+	}
+
+	private static String onOff(boolean b) { return b ? "on" : "off"; }
+
+	/** Sharing chat with the app: the owner's override if they set one, else your own allowread. */
+	private boolean readOn() { return config.owner_read != null ? config.owner_read : config.allow_read; }
+	/** Sending app messages in game: the owner's override if they set one, else your own allowreply. */
+	private boolean replyOn() { return config.owner_reply != null ? config.owner_reply : config.allow_send; }
+
+	/** A line in your own chat box only (never sent to the server). Safe from any thread. */
+	private static void notice(String text) {
+		Minecraft client = Minecraft.getInstance();
+		client.execute(() -> client.gui.hud.getChat().addClientSystemMessage(msg(text)));
+	}
+
+	/** Applies the owner's overrides from the tracker's answer and tells you in chat when one changes. */
+	private void applyForce(JsonObject r) {
+		if (!r.has("force") || !r.get("force").isJsonObject()) return;
+		JsonObject f = r.getAsJsonObject("force");
+		Boolean read = f.has("read") && !f.get("read").isJsonNull() ? f.get("read").getAsBoolean() : null;
+		Boolean reply = f.has("reply") && !f.get("reply").isJsonNull() ? f.get("reply").getAsBoolean() : null;
+		if (java.util.Objects.equals(read, config.owner_read) && java.util.Objects.equals(reply, config.owner_reply)) return;
+		if (!java.util.Objects.equals(read, config.owner_read))
+			notice(read == null ? "The tracker owner handed chat sharing back to you (" + onOff(config.allow_read) + ")."
+				: "The tracker owner turned chat sharing " + onOff(read) + " for this PC.");
+		if (!java.util.Objects.equals(reply, config.owner_reply))
+			notice(reply == null ? "The tracker owner handed replies back to you (" + onOff(config.allow_send) + ")."
+				: "The tracker owner turned replies from the app " + onOff(reply) + " for this PC.");
+		config.owner_read = read;
+		config.owner_reply = reply;
+		if (!readOn()) { queue.clear(); queued.set(0); }
+		saveConfig(config);
+	}
+
+	/** read = allowread (share chat with the app), else allowreply (let the app send chat and commands as you). */
+	private int cmdAllow(CommandContext<FabricClientCommandSource> c, boolean read) {
+		boolean on = BoolArgumentType.getBool(c, "on");
+		loop.execute(() -> {
+			if (read) {
+				config.allow_read = on;
+				if (!on) { queue.clear(); queued.set(0); }   // drop lines not sent yet
+			} else config.allow_send = on;
+			config.enabled = true;
+			saveConfig(config);
+		});
+		if ((read ? config.owner_read : config.owner_reply) != null) {   // saved, but the owner's setting wins for now
+			c.getSource().sendFeedback(msg("Saved, but the tracker owner has set this for now. Yours applies when they hand it back."));
+			return 1;
+		}
+		c.getSource().sendFeedback(msg(read
+			? (on ? "Chat is shared with the app." : "Chat is no longer shared with the app.")
+			: (on ? "The app can send chat and commands as you (if the owner allows it)." : "The app can no longer send as you.")));
+		return 1;
+	}
+
+	private int cmdKey(CommandContext<FabricClientCommandSource> c) {
+		FabricClientCommandSource src = c.getSource();
+		String code = StringArgumentType.getString(c, "code").strip();
+		if (code.replaceAll("[^A-Za-z0-9]", "").length() < 8) {
+			src.sendError(msg("That doesn't look like an access code."));
+			return 0;
+		}
+		src.sendFeedback(msg("Checking the code..."));
+		loop.execute(() -> {
+			String why;
+			try {
+				why = redeemCode(code);
+			} catch (IOException | RuntimeException e) {
+				why = "can't reach the tracker. Check your internet and try again.";
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				return;
+			}
+			if (why == null) {
+				config.enabled = true;
+				saveConfig(config);
+				lastConfigCheck = 0;
+			}
+			String done = why == null
+				? "Linked. Chat " + (readOn() ? "is shared" : "sharing is off (/mcserverstatus allowread true)") +
+					(lastSendAllowed ? ", and replies from the app are allowed by the owner." : ". Replies need Full access from the owner.")
+				: "Code not accepted: " + why;
+			boolean ok = why == null;
+			Minecraft.getInstance().execute(() -> { if (ok) src.sendFeedback(msg(done)); else src.sendError(msg(done)); });
+		});
+		return 1;
 	}
 
 	private static String errorOf(String body) {
@@ -297,6 +447,7 @@ public final class ChatBridge implements ClientModInitializer {
 			return;
 		}
 		if (r == null) return;
+		applyForce(r);
 		watching = r.has("watching") && r.get("watching").getAsBoolean();
 		if (watching && r.has("every") && !r.get("every").isJsonNull())
 			watchEvery = Math.max(1_000, Math.min(10_000, r.get("every").getAsLong()));
@@ -308,9 +459,11 @@ public final class ChatBridge implements ClientModInitializer {
 			if (handled.contains(id)) continue;
 			String text = o.has("text") ? o.get("text").getAsString() : "";
 			String target = o.has("server") ? o.get("server").getAsString() : "";
-			if (!config.allow_send) {
+			// Typed by the tracker owner in their dashboard (not in your own app): you get a note in chat.
+			boolean byOwner = o.has("by") && !o.get("by").isJsonNull() && "owner".equals(o.get("by").getAsString());
+			if (!replyOn()) {
 				handled.add(id);
-				done.add(new Done(id, false, "Sending is off. Set allow_send to true in config/mcstatus-chat.json"));
+				done.add(new Done(id, false, "Replying is off on the PC. Type /mcserverstatus allowreply true in game"));
 				continue;
 			}
 			if (sv == null || !sv.equals(target)) {
@@ -336,6 +489,7 @@ public final class ChatBridge implements ClientModInitializer {
 				}
 				if (clean.startsWith("/")) conn.sendCommand(clean.substring(1));
 				else conn.sendChat(clean);
+				if (byOwner) client.gui.hud.getChat().addClientSystemMessage(msg("The tracker owner sent this as you: " + clean));
 				done.add(new Done(id, true, null));
 			});
 			return; // one per tick
