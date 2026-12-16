@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -128,6 +129,10 @@ object Accent {
     val color: Color get() = custom.value?.let { Color(it) } ?: presets[index.intValue.coerceIn(0, presets.lastIndex)].second
     /** The accent a few shades darker, for warnings. */
     val warning: Color get() = lerp(color, Color.Black, 0.35f)
+    /** A credits-page colour is in use: more of the app takes the colour (buttons, switches, headings, panels). */
+    val tribute: Boolean get() = custom.value != null
+    /** Black or white, whichever reads best on the accent. */
+    val ink: Color get() = if (color.luminance() > 0.4f) Color.Black else Color.White
 
     fun init(ctx: Context) {
         val p = ctx.getSharedPreferences("mc", 0)
