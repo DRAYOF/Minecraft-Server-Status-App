@@ -151,13 +151,12 @@ class MonitorService : Service() {
     }
 
     private fun check(sv: Server, t: Track) {
-        val (host, port) = parseAddress(sv.address)
         // The extra full-list (query) attempt costs a UDP timeout, so only retry it every 5 minutes.
         val now = System.currentTimeMillis()
         val tryQuery = t.lastFull || t.queryWorks || now - t.lastQueryTry > 5 * 60_000L
         if (!t.lastFull && tryQuery) t.lastQueryTry = now
         // withPing = false: skip the latency round trip, which neither alerts nor history need.
-        val res = runCatching { McPing.fetch(host, port, tryQuery, withPing = false) }
+        val res = runCatching { McPing.fetchServer(sv, tryQuery, withPing = false) }
         // No answer twice in a row: the server is treated as off and everyone as gone.
         if (sv.record) Sessions.pingResult(this, sv.id, res.isSuccess)
         serverAlerts(sv, t, res.getOrNull())

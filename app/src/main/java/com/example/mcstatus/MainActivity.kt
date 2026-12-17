@@ -19,6 +19,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.Image
@@ -32,6 +33,12 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -130,6 +137,8 @@ class MainActivity : ComponentActivity() {
         TimeFmt.init(this)
         Accent.init(this)
         Cloud.scrubOld(this)
+        Tutorial.init(this)
+        AccessRequest.init(this)
         if (savedInstanceState == null) {
             handleIntent(intent)
             // Auto backup: every app open by default; otherwise make sure the next timed one is planned.
@@ -144,6 +153,7 @@ class MainActivity : ComponentActivity() {
                 Surface(Modifier.fillMaxSize(), color = Black) {
                     Box(Modifier.fillMaxSize()) {
                         App()
+                        TutorialOverlay() // first-run tour, shown once
                         CreditReveal() // the credits animation, drawn over everything (whole screen, bars too)
                     }
                 }
@@ -278,8 +288,7 @@ fun App() {
             coroutineScope {
                 servers.map { sv ->
                     async(Dispatchers.IO) {
-                        val (h, p) = parseAddress(sv.address)
-                        val r = runCatching { McPing.fetch(h, p, sv.id == selectedId) }
+                        val r = runCatching { McPing.fetchServer(sv, sv.id == selectedId) }
                         if (sv.record) Sessions.pingResult(ctx, sv.id, r.isSuccess)
                         r.getOrNull()?.let { res ->
                             if (sv.record) Sessions.seeUuids(ctx, sv.id, res.ids)
@@ -301,6 +310,17 @@ fun App() {
             hadMiss = miss
             refreshing = false
             delay(SettingsStore.load(ctx).uiRefreshSec * 1000L)
+        }
+    }
+
+    // No access yet: ask the owner once by itself, then check for the answer every 30 s while the app is open.
+    val reqState by AccessRequest.state
+    LaunchedEffect(fg, reqState) {
+        if (!fg) return@LaunchedEffect
+        withContext(Dispatchers.IO) { AccessRequest.askOnce(ctx) }
+        while (AccessRequest.state.value == AccessRequest.PENDING) {
+            if (withContext(Dispatchers.IO) { runCatching { AccessRequest.check(ctx) }.getOrDefault(false) }) histTick++
+            delay(30_000L)
         }
     }
 
@@ -327,22 +347,26 @@ fun App() {
         } else if (sel != null && boardFor == sel.id) {
             LeaderboardScreen(sel, histTick) { boardFor = null }
         } else if (sel == null) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            // One clean top bar: title on the left, small icons on the right, Add as the one main button.
+            TopBar(Modifier.padding(bottom = Gap.Card)) {
                 Text("SERVERS", style = MaterialTheme.typography.titleMedium, letterSpacing = 3.sp, color = HeadingColor)
                 Spacer(Modifier.weight(1f))
-                OutlinedButton(
-                    onClick = { dialogServer = null; dialogOpen = true },
-                    border = BorderStroke(1.dp, White),
-                ) { Text("+ Add") }
-            }
-            Row(Modifier.fillMaxWidth().padding(bottom = Gap.Card), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { refreshTick++ }, enabled = !refreshing) {
-                    Text(if (refreshing) "Refreshing…" else "↻ Refresh")
-                }
-                TextButton(onClick = { showSettings = true }) { Text("Settings") }
                 if (Cloud.chatAllowed(ctx)) TextButton(onClick = { showChat = true }) { Text("Chat") }
+                RefreshIcon(refreshing) { refreshTick++ }
+                IconButton(onClick = { showSettings = true }) { Icon(Icons.Filled.Settings, "Settings") }
+                if (servers.isNotEmpty()) FilledIconButton(onClick = { dialogServer = null; dialogOpen = true }) {
+                    Icon(Icons.Filled.Add, "Add server")
+                }
             }
-            if (servers.isEmpty()) Text("No servers yet.", color = Dim)
+            if (servers.isEmpty()) Panel {
+                Text("No servers yet", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(Gap.Line))
+                Text("Add one to see who's online.", color = Dim)
+                Spacer(Modifier.height(Gap.Block))
+                Button(onClick = { dialogServer = null; dialogOpen = true }, modifier = Modifier.fillMaxWidth()) {
+                    Text("+ Add server")
+                }
+            }
             LazyColumn(verticalArrangement = Arrangement.spacedBy(Gap.Card)) {
                 items(servers, key = { it.id }) { sv ->
                     ServerRow(sv, statuses[sv.id], { selectedId = sv.id }, { requestNotify(sv.id, it) })
@@ -350,16 +374,17 @@ fun App() {
             }
         } else {
             val st = statuses[sel.id]
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { selectedId = null }) { Text("‹ Back") }
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = { refreshTick++ }, enabled = !refreshing) {
-                    Text(if (refreshing) "Refreshing…" else "↻ Refresh")
+            TopBar {
+                BackIcon { selectedId = null }
+                Column(Modifier.weight(1f).padding(horizontal = Gap.Line)) {
+                    Text(sel.name, style = MaterialTheme.typography.titleLarge, maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                    Text(sel.address, style = MaterialTheme.typography.bodySmall, color = Dim, maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                 }
-                TextButton(onClick = { dialogServer = sel; dialogOpen = true }) { Text("Edit") }
+                RefreshIcon(refreshing) { refreshTick++ }
+                IconButton(onClick = { dialogServer = sel; dialogOpen = true }) { Icon(Icons.Filled.Edit, "Edit server") }
             }
-            Text(sel.name, style = MaterialTheme.typography.headlineMedium)
-            Text(sel.address, color = Dim)
             Spacer(Modifier.height(Gap.Card))
             val scope = rememberCoroutineScope()
             val hist by produceState<History?>(null, sel.id, st, histTick) {
@@ -508,10 +533,10 @@ fun App() {
         val d = dialogServer
         ServerDialog(
             initial = d,
-            onSave = { n, a ->
+            onSave = { n, a, ed ->
                 val name = n.ifBlank { a }
-                if (d == null) update(servers + Server(UUID.randomUUID().toString(), name, a))
-                else update(servers.map { if (it.id == d.id) it.copy(name = name, address = a) else it })
+                if (d == null) update(servers + Server(UUID.randomUUID().toString(), name, a, edition = ed))
+                else update(servers.map { if (it.id == d.id) it.copy(name = name, address = a, edition = ed) else it })
                 syncService()
                 dialogOpen = false
             },
@@ -534,7 +559,7 @@ fun ServerRow(sv: Server, st: UiState?, onOpen: () -> Unit, onNotify: (Boolean) 
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(sv.name, style = MaterialTheme.typography.titleMedium)
-                Text(sv.address, style = MaterialTheme.typography.bodySmall, color = Dim)
+                Text(sv.address + if (sv.isBedrock) "  ·  Bedrock" else "", style = MaterialTheme.typography.bodySmall, color = Dim)
                 Spacer(Modifier.height(Gap.Line))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     when (st) {
@@ -557,9 +582,22 @@ fun ServerRow(sv: Server, st: UiState?, onOpen: () -> Unit, onNotify: (Boolean) 
 }
 
 @Composable
-fun ServerDialog(initial: Server?, onSave: (String, String) -> Unit, onDelete: (() -> Unit)?, onDismiss: () -> Unit) {
+fun ServerDialog(initial: Server?, onSave: (String, String, String) -> Unit, onDelete: (() -> Unit)?, onDismiss: () -> Unit) {
     var name by remember { mutableStateOf(initial?.name ?: "") }
     var addr by remember { mutableStateOf(initial?.address ?: "") }
+    var edition by remember { mutableStateOf(initial?.edition ?: Edition.AUTO) }
+    var checking by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    fun save() {
+        if (edition != Edition.AUTO) { onSave(name.trim(), addr.trim(), edition); return }
+        // Auto: find out which edition answers, so later checks go straight to it.
+        checking = true
+        scope.launch {
+            val found = withContext(Dispatchers.IO) { McPing.detect(addr.trim()) }
+            checking = false
+            onSave(name.trim(), addr.trim(), found ?: Edition.AUTO) // no answer yet: keep trying both
+        }
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = PanelColor, titleContentColor = White, textContentColor = White,
@@ -569,13 +607,22 @@ fun ServerDialog(initial: Server?, onSave: (String, String) -> Unit, onDelete: (
                 OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true)
                 Spacer(Modifier.height(Gap.Item))
                 OutlinedTextField(addr, { addr = it }, label = { Text("Address") }, singleLine = true)
+                Spacer(Modifier.height(Gap.Block))
+                ChoiceRow(listOf(0 to "Auto", 1 to "Java", 2 to "Bedrock"),
+                    when (edition) { Edition.JAVA -> 1; Edition.BEDROCK -> 2; else -> 0 }) {
+                    edition = when (it) { 1 -> Edition.JAVA; 2 -> Edition.BEDROCK; else -> Edition.AUTO }
+                }
+                if (checking) {
+                    Spacer(Modifier.height(Gap.Item))
+                    Text("Checking…", style = MaterialTheme.typography.bodySmall, color = Dim)
+                }
             }
         },
         confirmButton = {
             Row {
                 if (onDelete != null) TextButton(onClick = onDelete) { Text("Delete") }
                 TextButton(onClick = onDismiss) { Text("Cancel") }
-                TextButton(onClick = { onSave(name.trim(), addr.trim()) }, enabled = addr.isNotBlank()) { Text("Save") }
+                TextButton(onClick = { save() }, enabled = addr.isNotBlank() && !checking) { Text("Save") }
             }
         },
     )
@@ -623,21 +670,35 @@ fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> 
                         ),
                     )
                 }
-            }
-        }
-        item {
-            Panel {
-                Text("Stats", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(Gap.Block))
-                Stat("Players", "${s.online} / ${s.max}")
+                // The numbers people look at most, big; the rest folds away under "Details".
+                Row(verticalAlignment = Alignment.Bottom) {
+                    Text("${s.online}", fontSize = 34.sp, color = if (s.online > 0) OnlineGreen else White)
+                    Text(" / ${s.max} online", Modifier.padding(bottom = 6.dp), color = Dim)
+                    Spacer(Modifier.weight(1f))
+                    s.latencyMs?.let { Text("$it ms", Modifier.padding(bottom = 6.dp), color = Dim) }
+                }
                 LinearProgressIndicator(
                     progress = { if (s.max > 0) (s.online.toFloat() / s.max).coerceIn(0f, 1f) else 0f },
                     modifier = Modifier.fillMaxWidth().padding(vertical = Gap.Item),
+                    color = OnlineGreen,
                 )
-                Stat("Version", s.version)
-                Stat("Protocol", s.protocol.toString())
-                Stat("Latency", s.latencyMs?.let { "$it ms" } ?: "n/a")
-                s.extras.forEach { (k, v) -> Stat(k.replaceFirstChar { it.uppercase() }, v) }
+                var details by rememberSaveable { mutableStateOf(false) }
+                Row(
+                    Modifier.fillMaxWidth().clickable { details = !details }.padding(vertical = Gap.Line),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Details", Modifier.weight(1f), color = Dim)
+                    Text(if (details) "▲" else "▼", color = Dim, fontSize = 11.sp)
+                }
+                AnimatedVisibility(details) {
+                    Column {
+                        Stat("Version", s.version)
+                        Stat("Protocol", s.protocol.toString())
+                        Stat("Latency", s.latencyMs?.let { "$it ms" } ?: "n/a")
+                        s.extras.forEach { (k, v) -> Stat(k.replaceFirstChar { it.uppercase() }, v) }
+                    }
+                }
             }
         }
         item {
@@ -648,7 +709,8 @@ fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> 
                 }
                 Spacer(Modifier.height(Gap.Block))
                 if (s.players.isEmpty()) Text(
-                    if (s.online > 0) "${s.online} online, but the server doesn't share names."
+                    if (s.online > 0 && s.bedrock) "${s.online} online. Bedrock servers don't share names."
+                    else if (s.online > 0) "${s.online} online, but the server doesn't share names."
                     else "Nobody online right now.",
                     color = Dim,
                 )
@@ -666,7 +728,7 @@ fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> 
                         }
                     }
                 }
-                if (!s.fullPlayerList && s.online > 0) {
+                if (!s.fullPlayerList && s.online > 0 && !s.bedrock) {
                     Spacer(Modifier.height(Gap.Block))
                     Text(
                         if (s.queryWorks) "Sample only (query missed, retrying)" else "Sample only (enable-query is off)",
@@ -711,6 +773,7 @@ fun SettingsScreen(onBack: () -> Unit) {
     var cloudOn by remember { mutableStateOf(Cloud.synced(ctx)) }
     var confirmDisconnect by remember { mutableStateOf(false) }
     var showCredits by remember { mutableStateOf(false) }
+    var page by rememberSaveable { mutableStateOf<String?>(null) } // null = the settings menu
     if (showCredits) { CreditsScreen { showCredits = false }; return }
     fun ignoring() = (ctx.getSystemService(Context.POWER_SERVICE) as PowerManager)
         .isIgnoringBatteryOptimizations(ctx.packageName)
@@ -766,336 +829,356 @@ fun SettingsScreen(onBack: () -> Unit) {
         )
     }
 
+    // Settings open on a short menu; each group has its own page, so there's never a wall of options.
+    BackHandler(enabled = page != null) { page = null }
     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(Gap.Card)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = onBack) { Text("‹ Back") }
-        }
-        Text("SETTINGS", style = MaterialTheme.typography.titleMedium, letterSpacing = 3.sp, color = HeadingColor)
-
-        if (cloudOn) {
-            val usage by produceState<Pair<Boolean, CloudUsage?>>(false to null, cloudOn) {
-                value = true to withContext(Dispatchers.IO) { Cloud.usage(ctx) }
-            }
-            UsagePanel(usage.second, loaded = usage.first)
+        TopBar {
+            BackIcon { if (page != null) page = null else onBack() }
+            Text(
+                (SettingsPages.find { it.first == page }?.second ?: "Settings").uppercase(),
+                style = MaterialTheme.typography.titleMedium, letterSpacing = 3.sp, color = HeadingColor,
+            )
         }
 
-        Panel {
-            Text("Notifications", style = MaterialTheme.typography.titleMedium)
-            ToggleRow("Player joined", null, cfg.notifyJoin) {
-                set(cfg.copy(notifyJoin = it))
+        if (page == null) Panel {
+            SettingsPages.forEachIndexed { i, (id, title) ->
+                if (i > 0) HorizontalDivider(color = LineColor)
+                MenuRow(title, null) { page = id }
             }
-            ToggleRow("Player left", null, cfg.notifyLeave) {
-                set(cfg.copy(notifyLeave = it))
+        }
+        if (page == null) Panel {
+            MenuRow("Show tutorial again", null) { Tutorial.replay() }
+        }
+        if (page == null || page == "tracker") AppIdRow()
+
+        if (page == "alerts") {
+            Panel {
+                ToggleRow("Player joined", null, cfg.notifyJoin) {
+                    set(cfg.copy(notifyJoin = it))
+                }
+                ToggleRow("Player left", null, cfg.notifyLeave) {
+                    set(cfg.copy(notifyLeave = it))
+                }
+                ToggleRow(
+                    "Player count changed",
+                    null,
+                    cfg.notifyCount,
+                ) { set(cfg.copy(notifyCount = it)) }
+                ToggleRow(
+                    "Server offline / back online",
+                    null,
+                    cfg.notifyServer,
+                ) { set(cfg.copy(notifyServer = it)) }
+                ToggleRow(
+                    "Quiet hours",
+                    null,
+                    cfg.quietOn,
+                ) { set(cfg.copy(quietOn = it)) }
+                if (cfg.quietOn) {
+                    HourStepper("From", cfg.quietStart) { set(cfg.copy(quietStart = it)) }
+                    HourStepper("To", cfg.quietEnd) { set(cfg.copy(quietEnd = it)) }
+                }
+                Spacer(Modifier.height(Gap.Item))
+                OutlinedButton(onClick = {
+                    runCatching {
+                        ctx.startActivity(
+                            Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                                .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, ctx.packageName)
+                                .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, "monitor_min")
+                        )
+                    }
+                }, modifier = Modifier.fillMaxWidth(), border = BorderStroke(1.dp, LineColor)) {
+                    Text("Hide persistent notification")
+                }
             }
-            ToggleRow(
-                "Player count changed",
-                "For servers that hide names",
-                cfg.notifyCount,
-            ) { set(cfg.copy(notifyCount = it)) }
-            ToggleRow(
-                "Server offline / back online",
-                null,
-                cfg.notifyServer,
-            ) { set(cfg.copy(notifyServer = it)) }
-            ToggleRow(
-                "Quiet hours",
-                "Silences alerts only",
-                cfg.quietOn,
-            ) { set(cfg.copy(quietOn = it)) }
-            if (cfg.quietOn) {
-                HourStepper("From", cfg.quietStart) { set(cfg.copy(quietStart = it)) }
-                HourStepper("To", cfg.quietEnd) { set(cfg.copy(quietEnd = it)) }
+        }
+
+        if (page == "look") {
+            Panel {
+                PanelTitle("Colour")
+                AccentPicker { showCredits = true }
             }
-            if (!cfg.notifyJoin && !cfg.notifyLeave && !cfg.notifyCount && !cfg.notifyServer)
-                Text("All alerts off", Modifier.padding(bottom = Gap.Block), style = MaterialTheme.typography.bodySmall, color = Dim)
-            OutlinedButton(onClick = {
-                runCatching {
-                    ctx.startActivity(
-                        Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
-                            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, ctx.packageName)
-                            .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, "monitor_min")
+
+            Panel {
+                PanelTitle("Time format")
+                ChoiceRow(listOf(1 to "24-hour", 0 to "12-hour"), if (cfg.use24h) 1 else 0) {
+                    set(cfg.copy(use24h = it == 1))
+                }
+            }
+        }
+
+        if (page == "tracker") {
+            if (cloudOn) {
+                val usage by produceState<Pair<Boolean, CloudUsage?>>(false to null, cloudOn) {
+                    value = true to withContext(Dispatchers.IO) { Cloud.usage(ctx) }
+                }
+                UsagePanel(usage.second, loaded = usage.first)
+            }
+
+            Panel {
+                var joined by remember { mutableStateOf(Cloud.enabled(ctx)) }
+                var access by remember { mutableStateOf(Cloud.access(ctx)) }
+                    var cStatus by remember { mutableStateOf(Cloud.status(ctx)) }
+                var cError by remember { mutableStateOf<String?>(null) }
+                var cBusy by remember { mutableStateOf(false) }
+                fun refresh() {
+                    joined = Cloud.enabled(ctx); access = Cloud.access(ctx); cStatus = Cloud.status(ctx); cloudOn = Cloud.synced(ctx)
+                }
+                // A new phone asks the owner for access by itself; the owner approves it in the Access Dashboard.
+                val req by AccessRequest.state
+                LaunchedEffect(req) { refresh() } // the key arrived (or the answer changed)
+                if (!joined) {
+                    when (req) {
+                        AccessRequest.PENDING -> {
+                            Row(Modifier.fillMaxWidth().height(Gap.Row), verticalAlignment = Alignment.CenterVertically) {
+                                Text("Waiting for approval", Modifier.weight(1f).padding(end = Gap.Block))
+                                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Accent.color)
+                            }
+                            OutlinedButton(
+                                onClick = { AccessRequest.cancel(ctx) }, modifier = Modifier.fillMaxWidth(),
+                                border = BorderStroke(1.dp, LineColor),
+                            ) { Text("Cancel request") }
+                        }
+                        else -> {
+                            if (req == AccessRequest.DENIED) {
+                                Text("Request declined", color = Dim)
+                                Spacer(Modifier.height(Gap.Block))
+                            }
+                            Button(
+                                onClick = {
+                                    cBusy = true; cError = null
+                                    scope.launch {
+                                        val r = withContext(Dispatchers.IO) { runCatching { AccessRequest.ask(ctx) } }
+                                        r.onFailure { e -> cError = if (e is Exception) Cloud.explain(e) else e.toString() }
+                                        cBusy = false
+                                    }
+                                },
+                                enabled = !cBusy, modifier = Modifier.fillMaxWidth(),
+                            ) { Text(if (cBusy) "Sending…" else if (req == AccessRequest.DENIED) "Ask again" else "Request access") }
+                            cError?.let {
+                                Spacer(Modifier.height(Gap.Line))
+                                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+                } else {
+                    val a = access
+                    Row(Modifier.fillMaxWidth().height(Gap.Row), verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (a?.paused == true) "Paused" else "Connected", Modifier.weight(1f).padding(end = Gap.Block))
+                        if (a != null) Text(
+                            a.label, color = Accent.color, style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.border(1.dp, Accent.color, RoundedCornerShape(50)).padding(horizontal = 10.dp, vertical = 3.dp),
+                        )
+                    }
+                    if (a != null) {
+                        val used = ServerStore.load(ctx).filter { it.record && !it.isBedrock }.map { Cloud.key(it.address) }.distinct().size
+                        Row(Modifier.fillMaxWidth().height(Gap.Row), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Servers", Modifier.weight(1f))
+                            Text("$used of ${a.maxServers}", color = Dim)
+                        }
+                        Cloud.forced(ctx, "sync")?.let { m ->
+                            Row(Modifier.fillMaxWidth().height(Gap.Row), verticalAlignment = Alignment.CenterVertically) {
+                                Text("Sync every", Modifier.weight(1f).padding(end = Gap.Block))
+                                Text("$m min", color = Dim)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(Gap.Item))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Gap.Item)) {
+                        Button(
+                            onClick = {
+                                cBusy = true
+                                scope.launch {
+                                    withContext(Dispatchers.IO) { runCatching { Cloud.sync(ctx) } }
+                                    refresh()
+                                    cBusy = false
+                                }
+                            },
+                            enabled = !cBusy, modifier = Modifier.weight(1f),
+                        ) { Text(if (cBusy) "Syncing…" else "Sync now") }
+                        OutlinedButton(
+                            onClick = { confirmDisconnect = true },
+                            enabled = !cBusy, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, LineColor),
+                        ) { Text("Disconnect") }
+                    }
+                    if (confirmDisconnect) AlertDialog(
+                        onDismissRequest = { confirmDisconnect = false },
+                        title = { Text("Disconnect?") },
+                        text = { Text("You'll need to ask for access again. Saved history stays.") },
+                        confirmButton = {
+                            TextButton(onClick = { Cloud.disconnect(ctx); confirmDisconnect = false; refresh() }) { Text("Disconnect") }
+                        },
+                        dismissButton = { TextButton(onClick = { confirmDisconnect = false }) { Text("Cancel") } },
                     )
                 }
-            }, modifier = Modifier.fillMaxWidth(), border = BorderStroke(1.dp, LineColor)) {
-                Text("Hide persistent notification")
-            }
-        }
-
-        Panel {
-            Text("Colour", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(Gap.Block))
-            AccentPicker { showCredits = true }
-        }
-
-        Panel {
-            Text("Time format", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(Gap.Block))
-            ChoiceRow(listOf(1 to "24-hour (14:00)", 0 to "12-hour (2 PM)"), if (cfg.use24h) 1 else 0) {
-                set(cfg.copy(use24h = it == 1))
-            }
-        }
-
-        if (cloudOn && Cloud.chatAllowed(ctx)) Panel {
-            Text("Game chat", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(Gap.Block))
-            val speedSet = Cloud.forced(ctx, "chatSpeed") != null
-            val idleSet = Cloud.forced(ctx, "chatIdle") != null
-            OwnerLabel("Speed", speedSet)
-            Spacer(Modifier.height(Gap.Item))
-            ChoiceRow(listOf(1 to "1s", 2 to "2s", 3 to "3s", 5 to "5s"), cfg.chatPollSec, locked = speedSet) {
-                set(cfg.copy(chatPollSec = it))
-            }
-            Text(chatSpeedNote(cfg.chatPollSec), Modifier.padding(top = Gap.Item),
-                style = MaterialTheme.typography.bodySmall, color = Dim)
-            Spacer(Modifier.height(Gap.Block))
-            OwnerLabel("Slow down after", idleSet)
-            Spacer(Modifier.height(Gap.Item))
-            ChoiceRow(listOf(5 to "5m", 10 to "10m", 30 to "30m", 0 to "Never"), cfg.chatIdleMin, locked = idleSet) {
-                set(cfg.copy(chatIdleMin = it))
-            }
-        }
-
-        Panel {
-            Text("App refresh", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(Gap.Block))
-            ChoiceRow(listOf(5 to "5s", 10 to "10s", 30 to "30s", 60 to "1m"), cfg.uiRefreshSec) {
-                set(cfg.copy(uiRefreshSec = it))
-            }
-        }
-
-        Panel {
-            Text("Background checks", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(Gap.Block))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Gap.Item)) {
-                listOf(15 to "15s", 30 to "30s", 60 to "1m", 300 to "5m", 900 to "15m").forEach { (sec, label) ->
-                    val m = Modifier.weight(1f)
-                    if (cfg.intervalSec == sec) {
-                        Button(onClick = { set(cfg.copy(intervalSec = sec)) }, modifier = m,
-                            contentPadding = PaddingValues(0.dp)) { Text(label) }
-                    } else {
-                        OutlinedButton(onClick = { set(cfg.copy(intervalSec = sec)) }, modifier = m,
-                            contentPadding = PaddingValues(0.dp),
-                            border = BorderStroke(1.dp, LineColor)) { Text(label) }
-                    }
+                if (cStatus.isNotBlank()) {
+                    Spacer(Modifier.height(Gap.Item))
+                    Text(cStatus, style = MaterialTheme.typography.bodySmall, color = Dim)
                 }
             }
-        }
 
-        Panel {
-            Text("Save battery", style = MaterialTheme.typography.titleMedium)
-            ToggleRow("Wi-Fi only", null, cfg.wifiOnly) {
-                set(cfg.copy(wifiOnly = it))
-            }
-            if (cloudOn) ToggleRow(
-                "Cloud only in Battery Saver",
-                "Tracker records instead",
-                cfg.slowOnSaver,
-            ) { set(cfg.copy(slowOnSaver = it)) }
-        }
-
-        Panel {
-            Text("Playtime tracker", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(Gap.Block))
-            var joined by remember { mutableStateOf(Cloud.enabled(ctx)) }
-            var access by remember { mutableStateOf(Cloud.access(ctx)) }
-            var code by remember { mutableStateOf("") }
-            var cStatus by remember { mutableStateOf(Cloud.status(ctx)) }
-            var cError by remember { mutableStateOf<String?>(null) }
-            var cBusy by remember { mutableStateOf(false) }
-            fun refresh() {
-                joined = Cloud.enabled(ctx); access = Cloud.access(ctx); cStatus = Cloud.status(ctx); cloudOn = Cloud.synced(ctx)
-            }
-            if (!joined) {
-                OutlinedTextField(
-                    code, { v -> code = v.uppercase().filter { it.isLetterOrDigit() || it == '-' || it == ' ' }.take(20); cError = null },
-                    Modifier.fillMaxWidth(), singleLine = true,
-                    label = { Text("Access code") },
-                    placeholder = { Text("XXXX-XXXX-XXXX") },
-                    isError = cError != null,
-                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                        capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.Characters,
-                        keyboardType = androidx.compose.ui.text.input.KeyboardType.Password,
-                    ),
-                )
-                cError?.let {
-                    Spacer(Modifier.height(Gap.Line))
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            if (cloudOn && Cloud.chatAllowed(ctx)) Panel {
+                PanelTitle("Game chat")
+                val speedSet = Cloud.forced(ctx, "chatSpeed") != null
+                val idleSet = Cloud.forced(ctx, "chatIdle") != null
+                OwnerLabel("Speed", speedSet)
+                Spacer(Modifier.height(Gap.Item))
+                ChoiceRow(listOf(1 to "1s", 2 to "2s", 3 to "3s", 5 to "5s"), cfg.chatPollSec, locked = speedSet) {
+                    set(cfg.copy(chatPollSec = it))
                 }
                 Spacer(Modifier.height(Gap.Block))
-                Button(
+                OwnerLabel("Slow down after", idleSet)
+                Spacer(Modifier.height(Gap.Item))
+                ChoiceRow(listOf(5 to "5m", 10 to "10m", 30 to "30m", 0 to "Never"), cfg.chatIdleMin, locked = idleSet) {
+                    set(cfg.copy(chatIdleMin = it))
+                }
+                // The chat mod joins with a one-time code this phone makes (no code from the owner needed).
+                var modCode by remember { mutableStateOf<String?>(null) }
+                var modBusy by remember { mutableStateOf(false) }
+                Spacer(Modifier.height(Gap.Block))
+                OutlinedButton(
                     onClick = {
-                        cBusy = true; cError = null
+                        modBusy = true
                         scope.launch {
-                            val r = withContext(Dispatchers.IO) { runCatching { Cloud.redeem(ctx, code) } }
-                            r.onFailure { e -> if (!Cloud.enabled(ctx)) cError = if (e is Exception) Cloud.explain(e) else e.toString() }
-                            if (Cloud.enabled(ctx)) code = ""
-                            refresh()
-                            cBusy = false
+                            val r = withContext(Dispatchers.IO) { runCatching { Cloud.modCode(ctx) } }
+                            r.onSuccess { modCode = it }.onFailure { toast(if (it is Exception) Cloud.explain(it) else it.toString()) }
+                            modBusy = false
                         }
                     },
-                    enabled = !cBusy && code.count { it.isLetterOrDigit() } >= 8, modifier = Modifier.fillMaxWidth(),
-                ) { Text(if (cBusy) "Connecting…" else "Connect") }
-            } else {
-                val a = access
-                Row(Modifier.fillMaxWidth().height(Gap.Row), verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (a?.paused == true) "Paused" else "Connected", Modifier.weight(1f).padding(end = Gap.Block))
-                    if (a != null) Text(
-                        a.label, color = Accent.color, style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.border(1.dp, Accent.color, RoundedCornerShape(50)).padding(horizontal = 10.dp, vertical = 3.dp),
-                    )
-                }
-                if (a != null) {
-                    val used = ServerStore.load(ctx).filter { it.record }.map { Cloud.key(it.address) }.distinct().size
-                    Row(Modifier.fillMaxWidth().height(Gap.Row), verticalAlignment = Alignment.CenterVertically) {
-                        Text("Servers", Modifier.weight(1f))
-                        Text("$used of ${a.maxServers}", color = Dim)
-                    }
-                    Cloud.forced(ctx, "sync")?.let { m ->
-                        Row(Modifier.fillMaxWidth().height(Gap.Row), verticalAlignment = Alignment.CenterVertically) {
-                            Text("Sync every", Modifier.weight(1f).padding(end = Gap.Block))
-                            Text("$m min · set by owner", color = Dim)
-                        }
-                    }
-                }
-                Spacer(Modifier.height(Gap.Item))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Gap.Item)) {
-                    Button(
-                        onClick = {
-                            cBusy = true
-                            scope.launch {
-                                withContext(Dispatchers.IO) { runCatching { Cloud.sync(ctx) } }
-                                refresh()
-                                cBusy = false
+                    enabled = !modBusy, modifier = Modifier.fillMaxWidth(), border = BorderStroke(1.dp, LineColor),
+                ) { Text(if (modBusy) "…" else "Link chat mod") }
+                modCode?.let { c ->
+                    AlertDialog(
+                        onDismissRequest = { modCode = null },
+                        containerColor = PanelColor, titleContentColor = White, textContentColor = White,
+                        title = { Text("Link chat mod") },
+                        text = {
+                            Column {
+                                Text("Type in game:", color = Dim)
+                                Spacer(Modifier.height(Gap.Item))
+                                androidx.compose.foundation.text.selection.SelectionContainer {
+                                    Text("/mcserverstatus key $c", style = MaterialTheme.typography.titleMedium)
+                                }
                             }
                         },
-                        enabled = !cBusy, modifier = Modifier.weight(1f),
-                    ) { Text(if (cBusy) "Syncing…" else "Sync now") }
-                    OutlinedButton(
-                        onClick = { confirmDisconnect = true },
-                        enabled = !cBusy, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, LineColor),
-                    ) { Text("Disconnect") }
+                        confirmButton = { TextButton(onClick = { modCode = null }) { Text("Done") } },
+                    )
                 }
-                if (confirmDisconnect) AlertDialog(
-                    onDismissRequest = { confirmDisconnect = false },
-                    title = { Text("Disconnect?") },
-                    text = { Text("You'll need a new access code to connect again. Saved history stays.") },
-                    confirmButton = {
-                        TextButton(onClick = { Cloud.disconnect(ctx); confirmDisconnect = false; refresh() }) { Text("Disconnect") }
-                    },
-                    dismissButton = { TextButton(onClick = { confirmDisconnect = false }) { Text("Cancel") } },
-                )
-            }
-            if (cStatus.isNotBlank()) {
-                Spacer(Modifier.height(Gap.Item))
-                Text(cStatus, style = MaterialTheme.typography.bodySmall, color = Dim)
             }
         }
 
-        Panel {
-            Text("Backup", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(Gap.Block))
-            var bMode by remember { mutableIntStateOf(AutoBackup.mode(ctx)) }
-            var bHour by remember { mutableIntStateOf(AutoBackup.hour(ctx)) }
-            var bEvery by remember { mutableIntStateOf(AutoBackup.everyHours(ctx)) }
-            fun plan(m: Int = bMode, h: Int = bHour, e: Int = bEvery) {
-                bMode = m; bHour = h; bEvery = e; AutoBackup.setPlan(ctx, m, h, e)
-            }
-            Text("Auto backup", color = Dim)
-            Spacer(Modifier.height(Gap.Item))
-            ChoiceRow(listOf(AutoBackup.MODE_OPEN to "App open", AutoBackup.MODE_DAILY to "Daily", AutoBackup.MODE_EVERY to "Interval"), bMode) { plan(m = it) }
-            when (bMode) {
-                AutoBackup.MODE_DAILY -> HourStepper("Time", bHour) { plan(h = it) }
-                AutoBackup.MODE_EVERY -> {
-                    Spacer(Modifier.height(Gap.Item))
-                    ChoiceRow(listOf(1 to "1h", 6 to "6h", 12 to "12h", 24 to "24h"), bEvery) { plan(e = it) }
+        if (page == "battery") {
+            Panel {
+                PanelTitle("App refresh")
+                ChoiceRow(listOf(5 to "5s", 10 to "10s", 30 to "30s", 60 to "1m"), cfg.uiRefreshSec) {
+                    set(cfg.copy(uiRefreshSec = it))
                 }
             }
-            val last = AutoBackup.last(ctx)
-            Text(
-                (if (last > 0) "Last " + TimeFmt.dateTime(last) else "No backup yet") + " · " + AutoBackup.folderLabel(ctx),
-                Modifier.padding(top = Gap.Item), style = MaterialTheme.typography.bodySmall, color = Dim,
-            )
-            Spacer(Modifier.height(Gap.Block))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Gap.Item)) {
-                Button(
-                    onClick = {
-                        // Opens the phone's file browser in the backup folder. Picking a file there offers to restore it.
-                        val open = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
-                        if (Build.VERSION.SDK_INT >= 26) open.putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, AutoBackup.folderUri())
-                        runCatching { showLauncher.launch(open) }.onFailure {
-                            runCatching { ctx.startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS)) }
+
+            Panel {
+                PanelTitle("Background checks")
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Gap.Item)) {
+                    listOf(15 to "15s", 30 to "30s", 60 to "1m", 300 to "5m", 900 to "15m").forEach { (sec, label) ->
+                        val m = Modifier.weight(1f)
+                        if (cfg.intervalSec == sec) {
+                            Button(onClick = { set(cfg.copy(intervalSec = sec)) }, modifier = m,
+                                contentPadding = PaddingValues(0.dp)) { Text(label) }
+                        } else {
+                            OutlinedButton(onClick = { set(cfg.copy(intervalSec = sec)) }, modifier = m,
+                                contentPadding = PaddingValues(0.dp),
+                                border = BorderStroke(1.dp, LineColor)) { Text(label) }
                         }
-                    },
-                    enabled = !busy, modifier = Modifier.weight(1f),
-                ) { Text("Show backup") }
-                OutlinedButton(
-                    onClick = { importLauncher.launch(arrayOf("application/json", "application/octet-stream", "text/plain")) },
-                    enabled = !busy, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, LineColor),
-                ) { Text("Restore") }
+                    }
+                }
             }
-        }
 
-        Panel {
-            Text("Background restrictions", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(Gap.Block))
-            Text(
-                if (unrestricted) "Unrestricted" else "Android may pause alerts while the phone sleeps",
-                style = MaterialTheme.typography.bodySmall, color = Dim,
-            )
-            Spacer(Modifier.height(Gap.Block))
-            if (!unrestricted) {
-                Button(onClick = {
+            Panel {
+                PanelTitle("Save battery")
+                ToggleRow("Wi-Fi only", null, cfg.wifiOnly) {
+                    set(cfg.copy(wifiOnly = it))
+                }
+                if (cloudOn) ToggleRow(
+                    "Cloud only in Battery Saver",
+                    null,
+                    cfg.slowOnSaver,
+                ) { set(cfg.copy(slowOnSaver = it)) }
+            }
+
+            Panel {
+                PanelTitle("Background restrictions")
+                StatusRow("Unrestricted use", unrestricted) {
                     val i = Intent(
                         android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                         Uri.parse("package:${ctx.packageName}"),
                     )
                     runCatching { launcher.launch(i) }.onFailure {
-                        runCatching {
-                            launcher.launch(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                        }
+                        runCatching { launcher.launch(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
                     }
-                }, modifier = Modifier.fillMaxWidth()) { Text("Allow unrestricted use") }
+                }
+                if (Build.VERSION.SDK_INT >= 31) StatusRow("On-time checks", exact) {
+                    runCatching {
+                        launcher.launch(Intent(android.provider.Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:${ctx.packageName}")))
+                    }
+                }
                 Spacer(Modifier.height(Gap.Item))
-            }
-            if (Build.VERSION.SDK_INT >= 31) {
-                Spacer(Modifier.height(Gap.Line))
-                Text(
-                    if (exact) "On-time checks: on" else "On-time checks: off",
-                    style = MaterialTheme.typography.bodySmall, color = Dim,
-                )
-                if (!exact) {
-                    Spacer(Modifier.height(Gap.Item))
-                    Button(onClick = {
-                        runCatching {
-                            launcher.launch(
-                                Intent(
-                                    android.provider.Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
-                                    Uri.parse("package:${ctx.packageName}"),
-                                )
+                OutlinedButton(onClick = {
+                    runCatching {
+                        ctx.startActivity(
+                            Intent(
+                                android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:${ctx.packageName}"),
                             )
-                        }
-                    }, modifier = Modifier.fillMaxWidth()) { Text("Allow alarms & reminders") }
-                }
-                Spacer(Modifier.height(Gap.Item))
-            }
-            OutlinedButton(onClick = {
-                runCatching {
-                    ctx.startActivity(
-                        Intent(
-                            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                            Uri.parse("package:${ctx.packageName}"),
                         )
-                    )
+                    }
+                }, modifier = Modifier.fillMaxWidth(), border = BorderStroke(1.dp, LineColor)) { Text("Open app settings") }
+            }
+        }
+
+        if (page == "backup") {
+            Panel {
+                var bMode by remember { mutableIntStateOf(AutoBackup.mode(ctx)) }
+                var bHour by remember { mutableIntStateOf(AutoBackup.hour(ctx)) }
+                var bEvery by remember { mutableIntStateOf(AutoBackup.everyHours(ctx)) }
+                fun plan(m: Int = bMode, h: Int = bHour, e: Int = bEvery) {
+                    bMode = m; bHour = h; bEvery = e; AutoBackup.setPlan(ctx, m, h, e)
                 }
-            }, modifier = Modifier.fillMaxWidth(), border = BorderStroke(1.dp, LineColor)) { Text("Open app settings") }
-            oemBatteryTip()?.let {
+                Text("Auto backup", color = Dim)
                 Spacer(Modifier.height(Gap.Item))
-                Text(it, style = MaterialTheme.typography.bodySmall, color = Dim)
+                ChoiceRow(listOf(AutoBackup.MODE_OPEN to "App open", AutoBackup.MODE_DAILY to "Daily", AutoBackup.MODE_EVERY to "Interval"), bMode) { plan(m = it) }
+                when (bMode) {
+                    AutoBackup.MODE_DAILY -> HourStepper("Time", bHour) { plan(h = it) }
+                    AutoBackup.MODE_EVERY -> {
+                        Spacer(Modifier.height(Gap.Item))
+                        ChoiceRow(listOf(1 to "1h", 6 to "6h", 12 to "12h", 24 to "24h"), bEvery) { plan(e = it) }
+                    }
+                }
+                val last = AutoBackup.last(ctx)
+                Text(
+                    if (last > 0) "Last " + TimeFmt.dateTime(last) else "No backup yet",
+                    Modifier.padding(top = Gap.Item), style = MaterialTheme.typography.bodySmall, color = Dim,
+                )
+                Spacer(Modifier.height(Gap.Block))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Gap.Item)) {
+                    Button(
+                        onClick = {
+                            // Opens the phone's file browser in the backup folder. Picking a file there offers to restore it.
+                            val open = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                            if (Build.VERSION.SDK_INT >= 26) open.putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, AutoBackup.folderUri())
+                            runCatching { showLauncher.launch(open) }.onFailure {
+                                runCatching { ctx.startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS)) }
+                            }
+                        },
+                        enabled = !busy, modifier = Modifier.weight(1f),
+                    ) { Text("Show backup") }
+                    OutlinedButton(
+                        onClick = { importLauncher.launch(arrayOf("application/json", "application/octet-stream", "text/plain")) },
+                        enabled = !busy, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, LineColor),
+                    ) { Text("Restore") }
+                }
             }
         }
     }
 }
-
 
 /** Today's Cloudflare requests against the free daily limit (counted by the tracker itself). */
 @Composable
@@ -1125,7 +1208,7 @@ private fun UsageBody(u: CloudUsage, pct: Int) {
         }
         val c = java.util.Calendar.getInstance().apply { timeInMillis = u.resetsAt }
         val reset = TimeFmt.clock(c.get(java.util.Calendar.HOUR_OF_DAY) * 60 + c.get(java.util.Calendar.MINUTE))
-        Text("Resets $reset · Yesterday ${"%,d".format(u.yesterday)}", Modifier.padding(top = Gap.Item),
+        Text("Resets $reset", Modifier.padding(top = Gap.Item),
             style = MaterialTheme.typography.bodySmall, color = Dim)
     }
 }
@@ -1185,5 +1268,81 @@ fun OwnerLabel(label: String, set: Boolean) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(label, Modifier.weight(1f).padding(end = Gap.Block))
         if (set) Text("Set by owner", style = MaterialTheme.typography.bodySmall, color = Dim)
+    }
+}
+
+
+/** The row at the top of every screen: same height everywhere, so screens line up when switching. */
+@Composable
+fun TopBar(modifier: Modifier = Modifier, content: @Composable RowScope.() -> Unit) =
+    Row(modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically, content = content)
+
+@Composable
+fun BackIcon(onBack: () -> Unit) = IconButton(onClick = onBack) {
+    Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back")
+}
+
+/** Refresh as an icon; a small spinner takes its place while a check is running. */
+@Composable
+fun RefreshIcon(busy: Boolean, onClick: () -> Unit) = IconButton(onClick = onClick, enabled = !busy) {
+    if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Dim)
+    else Icon(Icons.Filled.Refresh, "Refresh")
+}
+
+/** The settings groups, in menu order: id to title. */
+private val SettingsPages = listOf(
+    "alerts" to "Alerts",
+    "look" to "Look",
+    "tracker" to "Playtime tracker",
+    "battery" to "Battery & background",
+    "backup" to "Backup",
+)
+
+/** A menu entry: title, optional small line, and an arrow. Same height as every setting row. */
+@Composable
+fun MenuRow(title: String, sub: String?, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = Gap.Row).clickable(onClick = onClick),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(end = Gap.Block)) {
+            Text(title)
+            if (sub != null) Text(sub, style = MaterialTheme.typography.bodySmall, color = Dim)
+        }
+        Text("›", color = Dim, fontSize = 22.sp)
+    }
+}
+
+/** This app's ID (the owner sees the same one in the dashboard). Tap to copy. */
+@Composable
+fun AppIdRow() {
+    val ctx = LocalContext.current
+    val id = remember { AppId.get(ctx) }
+    Row(
+        Modifier.fillMaxWidth().clickable {
+            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("App ID", id))
+            Toast.makeText(ctx, "App ID copied", Toast.LENGTH_SHORT).show()
+        }.padding(horizontal = Gap.Card, vertical = Gap.Item),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("App ID", Modifier.weight(1f), color = Dim)
+        Text(id, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace, letterSpacing = 1.sp)
+    }
+}
+
+/** A panel's heading, always followed by the same gap, so every panel starts the same way. */
+@Composable
+fun PanelTitle(text: String) {
+    Text(text, style = MaterialTheme.typography.titleMedium)
+    Spacer(Modifier.height(Gap.Block))
+}
+
+/** A permission row: "On" when granted, otherwise an Allow button. Same height as every setting row. */
+@Composable
+fun StatusRow(title: String, on: Boolean, onAllow: () -> Unit) {
+    Row(Modifier.fillMaxWidth().height(Gap.Row), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.weight(1f).padding(end = Gap.Block))
+        if (on) Text("On", color = Dim) else TextButton(onClick = onAllow) { Text("Allow") }
     }
 }

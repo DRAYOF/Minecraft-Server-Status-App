@@ -369,7 +369,9 @@ object Sessions {
         if (!Net.phoneOnline(ctx)) return
         val n = (fails[serverId] ?: 0) + 1
         fails[serverId] = n
-        if (n == OFFLINE_AFTER_FAILS && !Cloud.synced(ctx))
+        // The tracker decides only for servers it watches; Bedrock ones it can't reach, so the phone does.
+        val cloudWatches = Cloud.synced(ctx) && ServerStore.load(ctx).find { it.id == serverId }?.isBedrock != true
+        if (n == OFFLINE_AFTER_FAILS && !cloudWatches)
             db(ctx).execSQL("UPDATE sessions SET open=0 WHERE server_id=? AND open=1", arrayOf<Any>(serverId))
     }
 

@@ -12,8 +12,8 @@ android {
         targetSdk = 34
         // Raise versionCode for every new version: Android only installs an update over the
         // old app when the number is the same or higher.
-        versionCode = 33
-        versionName = "2.4.4"
+        versionCode = 35
+        versionName = "2.5"
     }
     // Every build must be signed with the SAME key, or Android refuses to install it over the
     // old version (you'd have to uninstall and lose data). The "Build APK" workflow supplies the
@@ -46,6 +46,7 @@ dependencies {
     implementation(platform("androidx.compose:compose-bom:2024.09.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
