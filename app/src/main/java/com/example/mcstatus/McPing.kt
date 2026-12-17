@@ -17,6 +17,7 @@ data class ServerStatus(
     val extras: Map<String, String>,
     val queryWorks: Boolean = false, // the full-list query has answered before, so a miss is just a lost packet
     val ids: Map<String, String> = emptyMap(), // name -> UUID from the status list (up to ~12 players at a time)
+    val bedrock: Boolean = false,
 )
 
 object McPing {
@@ -145,6 +146,115 @@ object McPing {
             out.add(name)
         }
         return out.toList()
+    }
+
+    /** Checks a saved server the right way for its edition (Auto tries Java first, then Bedrock). */
+    fun fetchServer(sv: Server, tryQuery: Boolean = true, withPing: Boolean = true): ServerStatus {
+        val (h, p) = parseAddress(sv.address)
+        val explicit = hasPort(sv.address)
+        val bp = if (explicit) p else BEDROCK_PORT
+        return when (sv.edition) {
+            Edition.JAVA -> fetch(h, p, tryQuery, withPing)
+            Edition.BEDROCK -> bedrock(h, bp, tryQuery)
+            else -> {
+                // Remember what answered, so later checks go straight to the right one.
+                val k = sv.address.trim().lowercase()
+                val first = detected[k] ?: if (explicit && p in BEDROCK_PORTS) Edition.BEDROCK else Edition.JAVA
+                val order = if (first == Edition.BEDROCK) listOf(Edition.BEDROCK, Edition.JAVA) else listOf(Edition.JAVA, Edition.BEDROCK)
+                var err: Throwable? = null
+                for (e in order) {
+                    val r = runCatching { if (e == Edition.JAVA) fetch(h, p, tryQuery, withPing) else bedrock(h, bp, tryQuery) }
+                    r.onSuccess { detected[k] = e; return it }
+                    err = err ?: r.exceptionOrNull()
+                }
+                throw err ?: IOException("No answer")
+            }
+        }
+    }
+
+    /** Which edition an Auto server answered as, or null if it hasn't answered yet. */
+    fun detected(address: String): String? = detected[address.trim().lowercase()]
+    private val detected = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** For the Add server dialog: which edition answers at this address, or null if neither does. */
+    fun detect(address: String): String? {
+        val probe = Server("", "", address, edition = Edition.AUTO)
+        return runCatching { fetchServer(probe, tryQuery = false, withPing = false) }
+            .getOrNull()?.let { if (it.bedrock) Edition.BEDROCK else Edition.JAVA }
+    }
+
+    const val BEDROCK_PORT = 19132
+    private val BEDROCK_PORTS = setOf(19132, 19133)
+
+    private fun hasPort(raw: String): Boolean {
+        val t = raw.trim().removePrefix("minecraft://")
+        val i = t.lastIndexOf(':')
+        return i > 0 && i < t.length - 1 && t.substring(i + 1).all { it.isDigit() }
+    }
+
+    private val RAKNET_MAGIC = byteArrayOf(
+        0x00, 0xFF.toByte(), 0xFF.toByte(), 0x00, 0xFE.toByte(), 0xFE.toByte(), 0xFE.toByte(), 0xFE.toByte(),
+        0xFD.toByte(), 0xFD.toByte(), 0xFD.toByte(), 0xFD.toByte(), 0x12, 0x34, 0x56, 0x78,
+    )
+
+    /**
+     * Bedrock Edition: RakNet "unconnected ping" over UDP. The answer has the MOTD, version and
+     * player count, but no names. Some Bedrock servers (PocketMine, Nukkit) also answer the
+     * GameSpy query on the same port, which gives the names.
+     */
+    private fun bedrock(host: String, port: Int, tryQuery: Boolean): ServerStatus {
+        val addr = InetAddress.getByName(host)
+        DatagramSocket().use { sock ->
+            sock.soTimeout = 1500
+            var reply: ByteArray? = null
+            var latency = 0L
+            for (attempt in 0 until 3) { // UDP: a lost packet is normal, so try a few times
+                val t0 = System.currentTimeMillis()
+                val req = java.nio.ByteBuffer.allocate(33)
+                    .put(0x01).putLong(t0).put(RAKNET_MAGIC).putLong(java.util.Random().nextLong()).array()
+                sock.send(DatagramPacket(req, req.size, addr, port))
+                val deadline = t0 + 1500
+                while (reply == null && System.currentTimeMillis() < deadline) {
+                    val pk = DatagramPacket(ByteArray(2048), 2048)
+                    try { sock.receive(pk) } catch (e: SocketTimeoutException) { break }
+                    val b = pk.data.copyOf(pk.length)
+                    if (b.size > 35 && b[0] == 0x1C.toByte()) { reply = b; latency = System.currentTimeMillis() - t0 }
+                }
+                if (reply != null) break
+            }
+            val b = reply ?: throw SocketTimeoutException("No answer")
+            val len = ((b[33].toInt() and 0xFF) shl 8) or (b[34].toInt() and 0xFF)
+            val text = String(b, 35, minOf(len, b.size - 35), Charsets.UTF_8)
+            return parseBedrock(text, latency).let { base ->
+                if (!tryQuery) base else queryFull(host, port)?.let { q ->
+                    if (q.names.size >= base.online) base.copy(players = q.names, fullPlayerList = true, queryWorks = true) else base
+                } ?: base
+            }
+        }
+    }
+
+    /** "MCPE;MOTD;protocol;version;online;max;serverId;sub MOTD;game mode;mode number;port4;port6;" */
+    internal fun parseBedrock(text: String, latencyMs: Long?): ServerStatus {
+        val f = text.split(';')
+        fun at(i: Int) = f.getOrNull(i).orEmpty()
+        val strip = Regex("§.")
+        val extras = LinkedHashMap<String, String>()
+        extras["edition"] = if (at(0) == "MCEE") "Education" else "Bedrock"
+        at(8).takeIf { it.isNotBlank() }?.let { extras["game mode"] = it }
+        at(7).replace(strip, "").takeIf { it.isNotBlank() }?.let { extras["world"] = it }
+        return ServerStatus(
+            motd = at(1).replace(strip, ""),
+            version = at(3),
+            protocol = at(2).toIntOrNull() ?: 0,
+            online = at(4).toIntOrNull() ?: 0,
+            max = at(5).toIntOrNull() ?: 0,
+            players = emptyList(),
+            fullPlayerList = false,
+            latencyMs = latencyMs,
+            favicon = null,
+            extras = extras,
+            bedrock = true,
+        )
     }
 
     fun fetch(host: String, port: Int, tryQuery: Boolean = true, withPing: Boolean = true): ServerStatus {

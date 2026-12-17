@@ -287,8 +287,7 @@ fun App() {
             coroutineScope {
                 servers.map { sv ->
                     async(Dispatchers.IO) {
-                        val (h, p) = parseAddress(sv.address)
-                        val r = runCatching { McPing.fetch(h, p, sv.id == selectedId) }
+                        val r = runCatching { McPing.fetchServer(sv, sv.id == selectedId) }
                         if (sv.record) Sessions.pingResult(ctx, sv.id, r.isSuccess)
                         r.getOrNull()?.let { res ->
                             if (sv.record) Sessions.seeUuids(ctx, sv.id, res.ids)
@@ -522,10 +521,10 @@ fun App() {
         val d = dialogServer
         ServerDialog(
             initial = d,
-            onSave = { n, a ->
+            onSave = { n, a, ed ->
                 val name = n.ifBlank { a }
-                if (d == null) update(servers + Server(UUID.randomUUID().toString(), name, a))
-                else update(servers.map { if (it.id == d.id) it.copy(name = name, address = a) else it })
+                if (d == null) update(servers + Server(UUID.randomUUID().toString(), name, a, edition = ed))
+                else update(servers.map { if (it.id == d.id) it.copy(name = name, address = a, edition = ed) else it })
                 syncService()
                 dialogOpen = false
             },
@@ -548,7 +547,7 @@ fun ServerRow(sv: Server, st: UiState?, onOpen: () -> Unit, onNotify: (Boolean) 
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(sv.name, style = MaterialTheme.typography.titleMedium)
-                Text(sv.address, style = MaterialTheme.typography.bodySmall, color = Dim)
+                Text(sv.address + if (sv.isBedrock) "  ·  Bedrock" else "", style = MaterialTheme.typography.bodySmall, color = Dim)
                 Spacer(Modifier.height(Gap.Line))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     when (st) {
@@ -571,9 +570,22 @@ fun ServerRow(sv: Server, st: UiState?, onOpen: () -> Unit, onNotify: (Boolean) 
 }
 
 @Composable
-fun ServerDialog(initial: Server?, onSave: (String, String) -> Unit, onDelete: (() -> Unit)?, onDismiss: () -> Unit) {
+fun ServerDialog(initial: Server?, onSave: (String, String, String) -> Unit, onDelete: (() -> Unit)?, onDismiss: () -> Unit) {
     var name by remember { mutableStateOf(initial?.name ?: "") }
     var addr by remember { mutableStateOf(initial?.address ?: "") }
+    var edition by remember { mutableStateOf(initial?.edition ?: Edition.AUTO) }
+    var checking by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    fun save() {
+        if (edition != Edition.AUTO) { onSave(name.trim(), addr.trim(), edition); return }
+        // Auto: find out which edition answers, so later checks go straight to it.
+        checking = true
+        scope.launch {
+            val found = withContext(Dispatchers.IO) { McPing.detect(addr.trim()) }
+            checking = false
+            onSave(name.trim(), addr.trim(), found ?: Edition.AUTO) // no answer yet: keep trying both
+        }
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = PanelColor, titleContentColor = White, textContentColor = White,
@@ -583,13 +595,22 @@ fun ServerDialog(initial: Server?, onSave: (String, String) -> Unit, onDelete: (
                 OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true)
                 Spacer(Modifier.height(Gap.Item))
                 OutlinedTextField(addr, { addr = it }, label = { Text("Address") }, singleLine = true)
+                Spacer(Modifier.height(Gap.Block))
+                ChoiceRow(listOf(0 to "Auto", 1 to "Java", 2 to "Bedrock"),
+                    when (edition) { Edition.JAVA -> 1; Edition.BEDROCK -> 2; else -> 0 }) {
+                    edition = when (it) { 1 -> Edition.JAVA; 2 -> Edition.BEDROCK; else -> Edition.AUTO }
+                }
+                if (checking) {
+                    Spacer(Modifier.height(Gap.Item))
+                    Text("Checking…", style = MaterialTheme.typography.bodySmall, color = Dim)
+                }
             }
         },
         confirmButton = {
             Row {
                 if (onDelete != null) TextButton(onClick = onDelete) { Text("Delete") }
                 TextButton(onClick = onDismiss) { Text("Cancel") }
-                TextButton(onClick = { onSave(name.trim(), addr.trim()) }, enabled = addr.isNotBlank()) { Text("Save") }
+                TextButton(onClick = { save() }, enabled = addr.isNotBlank() && !checking) { Text("Save") }
             }
         },
     )
@@ -676,7 +697,8 @@ fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> 
                 }
                 Spacer(Modifier.height(Gap.Block))
                 if (s.players.isEmpty()) Text(
-                    if (s.online > 0) "${s.online} online, but the server doesn't share names."
+                    if (s.online > 0 && s.bedrock) "${s.online} online. Bedrock servers don't share names."
+                    else if (s.online > 0) "${s.online} online, but the server doesn't share names."
                     else "Nobody online right now.",
                     color = Dim,
                 )
@@ -694,7 +716,7 @@ fun Result(s: ServerStatus, hist: History? = null, history: LazyListScope.() -> 
                         }
                     }
                 }
-                if (!s.fullPlayerList && s.online > 0) {
+                if (!s.fullPlayerList && s.online > 0 && !s.bedrock) {
                     Spacer(Modifier.height(Gap.Block))
                     Text(
                         if (s.queryWorks) "Sample only (query missed, retrying)" else "Sample only (enable-query is off)",
@@ -936,7 +958,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                         )
                     }
                     if (a != null) {
-                        val used = ServerStore.load(ctx).filter { it.record }.map { Cloud.key(it.address) }.distinct().size
+                        val used = ServerStore.load(ctx).filter { it.record && !it.isBedrock }.map { Cloud.key(it.address) }.distinct().size
                         Row(Modifier.fillMaxWidth().height(Gap.Row), verticalAlignment = Alignment.CenterVertically) {
                             Text("Servers", Modifier.weight(1f))
                             Text("$used of ${a.maxServers}", color = Dim)

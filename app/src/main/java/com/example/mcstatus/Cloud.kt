@@ -144,7 +144,8 @@ object Cloud {
             val token = token(ctx)
             require(token.startsWith("dk_")) { "Type an access code first." }
             // Servers with "Record history" on are the ones the tracker watches.
-            val watch = ServerStore.load(ctx).filter { it.record }.map { key(it.address) }.distinct()
+            // Bedrock servers answer over UDP only, which Cloudflare Workers can't send, so the phone tracks those itself.
+            val watch = ServerStore.load(ctx).filter { it.record && !it.isBedrock }.map { key(it.address) }.distinct()
             val max = maxServers(ctx)
             require(watch.size <= max) {
                 "This phone can have the tracker watch $max server(s). Turn off history for some."
