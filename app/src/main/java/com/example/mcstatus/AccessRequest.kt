@@ -40,7 +40,7 @@ object AccessRequest {
         val poll = "p_" + java.util.UUID.randomUUID().toString().replace("-", "") +
             java.util.UUID.randomUUID().toString().replace("-", "")
         val r = JSONObject(Cloud.call("POST", "${Cloud.URL}/api/request", "",
-            JSONObject().put("name", name()).put("poll", poll).toString()))
+            JSONObject().put("name", name()).put("poll", poll).put("appId", AppId.get(ctx)).toString()))
         Vault.put(ctx, POLL, poll)
         prefs(ctx).edit().putString("id", r.getString("id")).putBoolean("asked", true).remove("denied").apply()
         state.value = PENDING
@@ -85,5 +85,24 @@ object AccessRequest {
         Vault.put(ctx, POLL, null)
         prefs(ctx).edit().remove("id").apply()
         state.value = if (prefs(ctx).getBoolean("denied", false)) DENIED else NONE
+    }
+}
+
+/**
+ * This app's own ID, e.g. "MC-7K2P-QX9D": made once, shown in Settings, and sent with the access request,
+ * so the owner can match the request in the dashboard to the person. Kept in its own prefs (not in backups),
+ * so a backup restored on another phone doesn't copy it.
+ */
+object AppId {
+    private const val ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ" // no 0/O or 1/I, easy to read out loud
+
+    fun get(ctx: Context): String {
+        val p = ctx.getSharedPreferences("ident", 0)
+        p.getString("app_id", null)?.let { return it }
+        val r = java.security.SecureRandom()
+        val c = (1..8).map { ALPHABET[r.nextInt(ALPHABET.length)] }.joinToString("")
+        val id = "MC-${c.take(4)}-${c.drop(4)}"
+        p.edit().putString("app_id", id).apply()
+        return id
     }
 }

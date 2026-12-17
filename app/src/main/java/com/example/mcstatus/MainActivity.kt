@@ -849,6 +849,7 @@ fun SettingsScreen(onBack: () -> Unit) {
         if (page == null) Panel {
             MenuRow("Show tutorial again", null) { Tutorial.replay() }
         }
+        if (page == null || page == "tracker") AppIdRow()
 
         if (page == "alerts") {
             Panel {
@@ -1374,5 +1375,23 @@ fun MenuRow(title: String, sub: String?, onClick: () -> Unit) {
             if (sub != null) Text(sub, style = MaterialTheme.typography.bodySmall, color = Dim)
         }
         Text("›", color = Dim, fontSize = 22.sp)
+    }
+}
+
+/** This app's ID (the owner sees the same one in the dashboard). Tap to copy. */
+@Composable
+fun AppIdRow() {
+    val ctx = LocalContext.current
+    val id = remember { AppId.get(ctx) }
+    Row(
+        Modifier.fillMaxWidth().clickable {
+            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("App ID", id))
+            Toast.makeText(ctx, "App ID copied", Toast.LENGTH_SHORT).show()
+        }.padding(horizontal = Gap.Card, vertical = Gap.Item),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("App ID", Modifier.weight(1f), color = Dim)
+        Text(id, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace, letterSpacing = 1.sp)
     }
 }

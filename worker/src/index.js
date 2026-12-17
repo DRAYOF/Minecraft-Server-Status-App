@@ -17,7 +17,7 @@
 //   GET    /                         -> plain "running" text, no data
 //   POST   /api/redeem               -> no token, chat mod only: {"code","client":"mod"} -> {"key", ...}. The code is the
 //                                       one-time link code the user's own phone made (/api/mod-code); nobody makes codes by hand.
-//   POST   /api/request              -> no token: {"name","poll"} -> {"id"}. A new phone asks for access by itself (no code to
+//   POST   /api/request              -> no token: {"name","poll","appId"} -> {"id"}. A new phone asks for access by itself (no code to
 //                                       type). Nothing is given until the owner approves it in the dashboard.
 //   POST   /api/request/status       -> no token: {"id","poll"} -> {"status":"pending"|"denied"} or, once approved, the
 //                                       phone's key ({"status":"approved","key",...}) exactly once. "poll" is a secret only
@@ -90,6 +90,12 @@ const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
 const CREDITS_MAX = 20; // colours on the hidden credits page
 
 /** "#RRGGBB" in upper case from "rrggbb" / "#rgb" / "#RRGGBB", or null. */
+/** The App ID an app shows in its Settings: "MC-" and 8 letters/digits (no 0/O/1/I). Anything else is dropped. */
+export function cleanAppId(raw) {
+  const s = String(raw || "").toUpperCase();
+  return /^MC-[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}$/.test(s) ? s : null;
+}
+
 export function cleanHex(raw) {
   let h = String(raw || "").trim().replace(/^#/, "");
   if (/^[0-9a-fA-F]{3}$/.test(h)) h = h.split("").map((c) => c + c).join("");
@@ -349,6 +355,11 @@ export class Tracker extends DurableObject {
         id TEXT PRIMARY KEY, poll_hash TEXT NOT NULL, name TEXT, app TEXT, created INTEGER NOT NULL, seen INTEGER,
         status TEXT NOT NULL DEFAULT 'pending', level TEXT, max_servers INTEGER, daily_limit INTEGER, decided INTEGER);
     `);
+    // v11: the App ID each app shows in its Settings ("MC-XXXX-XXXX"), so the owner can tell who is who.
+    const rcols = this.sql.exec("PRAGMA table_info(access_requests)").toArray().map((c) => c.name);
+    if (!rcols.includes("app_id")) this.sql.exec("ALTER TABLE access_requests ADD COLUMN app_id TEXT");
+    const dcols11 = this.sql.exec("PRAGMA table_info(devices)").toArray().map((c) => c.name);
+    if (!dcols11.includes("app_id")) this.sql.exec("ALTER TABLE devices ADD COLUMN app_id TEXT");
     // First start with v4: the servers watched so far are the owner's.
     if (!this.sql.exec("SELECT COUNT(*) AS n FROM device_servers").one().n)
       this.sql.exec("INSERT OR IGNORE INTO device_servers(device, address) SELECT ?, address FROM servers", OWNER);
@@ -546,14 +557,14 @@ export class Tracker extends DurableObject {
 
   // ---------- access requests (no code: the phone asks, the owner approves) ----------
 
-  requestAccess(pollHash, name, now, app) {
+  requestAccess(pollHash, name, now, app, appId) {
     this.bump(now);
     this.sql.exec("DELETE FROM access_requests WHERE status<>'approved' AND created < ?", now - REQUEST_DAYS * 86_400_000);
     const open = this.sql.exec("SELECT COUNT(*) AS n FROM access_requests WHERE status='pending'").one().n;
     if (open >= REQUEST_MAX) return { error: "The tracker has too many requests waiting. Try again later.", status: 429 };
     const id = "r" + b64url(crypto.getRandomValues(new Uint8Array(9)));
-    this.sql.exec("INSERT INTO access_requests(id, poll_hash, name, app, created, seen) VALUES(?,?,?,?,?,?)",
-      id, pollHash, String(name || "").trim().slice(0, 40) || "Phone", app || null, now, now);
+    this.sql.exec("INSERT INTO access_requests(id, poll_hash, name, app, created, seen, app_id) VALUES(?,?,?,?,?,?,?)",
+      id, pollHash, String(name || "").trim().slice(0, 40) || "Phone", app || null, now, now, appId || null);
     return { id, status: "pending" };
   }
 
@@ -573,8 +584,8 @@ export class Tracker extends DurableObject {
     if (this.sql.exec("SELECT COUNT(*) AS n FROM devices").one().n >= DEVICE_MAX)
       return { status: "pending" }; // tracker full: stays approved, picked up once there's room
     const did = "d" + b64url(crypto.getRandomValues(new Uint8Array(6)));
-    this.sql.exec("INSERT INTO devices(id, key_hash, name, level, max_servers, daily_limit, created, seen, app) VALUES(?,?,?,?,?,?,?,?,?)",
-      did, keyHash, r.name || "Phone", r.level || "play", r.max_servers ?? DEVICE_SERVERS, r.daily_limit || 0, now, now, app || r.app || null);
+    this.sql.exec("INSERT INTO devices(id, key_hash, name, level, max_servers, daily_limit, created, seen, app, app_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
+      did, keyHash, r.name || "Phone", r.level || "play", r.max_servers ?? DEVICE_SERVERS, r.daily_limit || 0, now, now, app || r.app || null, r.app_id || null);
     this.sql.exec("DELETE FROM access_requests WHERE id=?", r.id); // the key is handed over once only
     const d = this.sql.exec("SELECT * FROM devices WHERE id=?", did).one();
     return { status: "approved", ...Tracker.me(d, 0), credits: this.credits() };
@@ -628,14 +639,14 @@ export class Tracker extends DurableObject {
       watched: [...new Set(servers.map((s) => s.address))].length,
       ownerServers: servers.filter((s) => s.device === OWNER).map((s) => s.address),
       requests: this.sql.exec(
-        "SELECT id, name, app, created, seen, status FROM access_requests WHERE status<>'denied' AND created >= ? ORDER BY created",
+        "SELECT id, name, app, app_id AS appId, created, seen, status FROM access_requests WHERE status<>'denied' AND created >= ? ORDER BY created",
         now - REQUEST_DAYS * 86_400_000).toArray(),
       devices: this.sql.exec("SELECT * FROM devices ORDER BY created").toArray().map((d) => {
         const per = this.deviceDays(d.id);
         const daily = days.map((day) => sum(per[day]));
         const today = per[days[6]] || {};
         return {
-          id: d.id, name: d.name, level: d.level, maxServers: d.max_servers, dailyLimit: d.daily_limit,
+          id: d.id, appId: d.app_id || null, name: d.name, level: d.level, maxServers: d.max_servers, dailyLimit: d.daily_limit,
           paused: !!d.paused, created: d.created,
           hasApp: !String(d.key_hash).startsWith("none:"), seen: d.seen, app: d.app,
           hasMod: !!d.mod_hash, modSeen: d.mod_seen, modApp: d.mod_app, modToday: today.mod || 0,
@@ -1050,7 +1061,8 @@ export default {
       const poll = String((body && body.poll) || "");
       if (poll.length < 24 || poll.length > 100) return json({ error: "Bad request." }, 400);
       const pollHash = await sha256(poll);
-      if (path === "/api/request") return reply(await stub(env).requestAccess(pollHash, body.name, now, appVersion(req)));
+      if (path === "/api/request")
+        return reply(await stub(env).requestAccess(pollHash, body.name, now, appVersion(req), cleanAppId(body.appId)));
       const key = newDeviceKey();
       const r = await stub(env).requestStatus(body.id, pollHash, await sha256(key), now, appVersion(req));
       return r.status === "approved" ? json({ ...r, key }) : reply(r);
