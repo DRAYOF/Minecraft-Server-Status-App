@@ -15,8 +15,8 @@
 //
 // Endpoints:
 //   GET    /                         -> plain "running" text, no data
-//   POST   /api/redeem               -> no token: {"code","name","client"} -> {"key", level, maxServers, ...}.
-//                                       Each code works once for the app and once for the chat mod (client "mod").
+//   POST   /api/redeem               -> no token, chat mod only: {"code","client":"mod"} -> {"key", ...}. The code is the
+//                                       one-time link code the user's own phone made (/api/mod-code); nobody makes codes by hand.
 //   POST   /api/request              -> no token: {"name","poll"} -> {"id"}. A new phone asks for access by itself (no code to
 //                                       type). Nothing is given until the owner approves it in the dashboard.
 //   POST   /api/request/status       -> no token: {"id","poll"} -> {"status":"pending"|"denied"} or, once approved, the
@@ -36,8 +36,6 @@
 //   POST   /api/chat/send            -> phone (full) or owner: {"text","server"}: a line or /command to send as the player
 //   GET    /api/admin                -> admin: codes, phones (with request stats), server counts
 //   POST   /api/admin/requests/ID    -> admin: {"approve":true,"name","level","maxServers","dailyLimit"} or {"approve":false}
-//   POST   /api/admin/invites        -> admin: {"note","level","maxServers","dailyLimit"} -> a new one-time code (7 days)
-//   DELETE /api/admin/invites/CODE   -> admin: cancel an unused code
 //   POST   /api/admin/devices/ID     -> admin (PATCH also works): {"name","level","maxServers","dailyLimit","paused","resetCount",
 //                                       "unlink":"app"|"mod"} (unlink = cut off just the phone or just the chat mod)
 //   POST   /api/admin/credits        -> admin: {"items":[{"color":"#RRGGBB","name","role","note"}]} credits page (write only, sent with sync)
@@ -70,8 +68,6 @@ const DAILY_LIMIT = 100_000;        // free plan: Durable Object (and Worker) re
 const USAGE_FLUSH = 25;             // save the request count every 25 requests (or each minute) to save row writes             // refresh "last seen" times at most this often (saves row writes)
 const CHAT_MAX_BATCH = 50;          // lines per POST from the mod
 const CHAT_MAX_TEXT = 1024;         // characters per line
-const INVITE_DAYS = 7;              // an unused invite code stops working after this many days
-const INVITE_MAX_OPEN = 20;         // unused codes at once
 const DEVICE_MAX = 20;              // invited phones at once
 const REQUEST_MAX = 30;             // access requests waiting for the owner at once (stops spam)
 const REQUEST_DAYS = 14;            // an unanswered request is dropped after this many days
@@ -459,7 +455,7 @@ export class Tracker extends DurableObject {
   asDevice(hash, op, args, now, app) {
     this.bump(now);
     const d = this.device(hash, now, app);
-    if (!d) return { error: "This access was removed. Ask the owner for a new access code.", status: 401, gone: true };
+    if (!d) return { error: "This access was removed. Request access again in the app.", status: 401, gone: true };
     const mod = d.client === "mod";
     // Usage is counted per user (phone + chat mod together); "mod" = posts from the chat mod.
     const kind = mod ? "mod" : op.startsWith("chat") ? "chat" : op === "sessions" ? "sync" : "other";
@@ -468,11 +464,11 @@ export class Tracker extends DurableObject {
     if (op === "me") return Tracker.me(d, used);
     if (d.paused) return { error: "The owner paused this access.", status: 403 };
     if (d.daily_limit > 0 && used > d.daily_limit)
-      return { error: "This access code reached its daily request limit. It resets at midnight UTC.", status: 429 };
+      return { error: "This phone reached its daily request limit. It resets at midnight UTC.", status: 429 };
     // The chat mod may only post chat (needs chat access); the phone may never post chat as the mod.
-    if (mod !== (op === "chatPost")) return { error: mod ? "A chat mod key can only send chat." : "Not allowed with an access code.", status: 403 };
+    if (mod !== (op === "chatPost")) return { error: mod ? "A chat mod key can only send chat." : "Not allowed with this key.", status: 403 };
     if (mod) {
-      if (d.level === "play") return { error: "This access code doesn't include game chat. Ask the owner for chat access.", status: 403 };
+      if (d.level === "play") return { error: "This access doesn't include game chat. Ask the owner for chat access.", status: 403 };
       const r = this.chatPost(args, now, true, d.level === "full", d.id);
       // The owner's overrides for this mod's switches ride along with every answer (no extra requests).
       return { ...r, force: Tracker.modForce(d) };
@@ -497,8 +493,8 @@ export class Tracker extends DurableObject {
       return this.chatGet(args.after, now, args.fast, args.every, true, d.id);
     }
     if (op === "chatSend") {
-      if (d.level !== "full") return { error: "This access code can read chat but not send.", status: 403 };
-      if (!d.mod_hash) return { error: "Your chat mod isn't linked yet. In game, type /mcserverstatus key and your access code.", status: 400 };
+      if (d.level !== "full") return { error: "This access can read chat but not send.", status: 403 };
+      if (!d.mod_hash) return { error: "Your chat mod isn't linked yet. In the app, tap Link chat mod.", status: 400 };
       const r = this.chatSend(args, now, true, d.id);
       return r.error ? { ...r, status: 400 } : r;
     }
@@ -518,7 +514,7 @@ export class Tracker extends DurableObject {
     const isMod = client === "mod";
     const c = cleanCode(code);
     const inv = c ? this.sql.exec("SELECT * FROM invites WHERE replace(code,'-','')=?", c).toArray()[0] : null;
-    if (!inv) return { error: "That code doesn't work. Check it, or ask the owner for a new one.", status: 403 };
+    if (!inv || inv.note !== "(mod link)") return { error: "That code doesn't work. In the app, tap Link chat mod for a new one.", status: 403 };
     const where = isMod ? "the chat mod" : "an app";
     if (isMod ? inv.mod_used : inv.used)
       return { error: `That code was already used by ${where}. Ask the owner for a new one.`, status: 403 };
@@ -634,12 +630,6 @@ export class Tracker extends DurableObject {
       requests: this.sql.exec(
         "SELECT id, name, app, created, seen, status FROM access_requests WHERE status<>'denied' AND created >= ? ORDER BY created",
         now - REQUEST_DAYS * 86_400_000).toArray(),
-      invites: this.sql.exec(
-        "SELECT code, note, level, max_servers AS maxServers, daily_limit AS dailyLimit, created, expires, " +
-        "used IS NOT NULL AS appJoined, mod_used IS NOT NULL AS modJoined FROM invites " +
-        // still listed while a part can join: the app, or the chat mod (codes with chat access)
-        "WHERE expires >= ? AND note IS NOT '(mod link)' AND (used IS NULL OR (mod_used IS NULL AND level <> 'play')) ORDER BY created DESC", now).toArray()
-        .map((r) => ({ ...r, appJoined: !!r.appJoined, modJoined: !!r.modJoined })),
       devices: this.sql.exec("SELECT * FROM devices ORDER BY created").toArray().map((d) => {
         const per = this.deviceDays(d.id);
         const daily = days.map((day) => sum(per[day]));
@@ -657,34 +647,6 @@ export class Tracker extends DurableObject {
         };
       }),
     };
-  }
-
-  createInvite(body, now) {
-    this.bump(now);
-    const open = this.sql.exec("SELECT COUNT(*) AS n FROM invites WHERE used IS NULL AND expires >= ?", now).one().n;
-    if (open >= INVITE_MAX_OPEN) return { error: `At most ${INVITE_MAX_OPEN} unused codes. Cancel some first.`, status: 400 };
-    const level = LEVELS.includes(body.level) ? body.level : "play";
-    const max = clampInt(body.maxServers, 0, TOTAL_SERVERS, level === "full" ? MAX_SERVERS : DEVICE_SERVERS);
-    const limit = clampInt(body.dailyLimit, 0, DAILY_LIMIT, 0);
-    const note = String(body.note || "").trim().slice(0, 40) || null;
-    for (let i = 0; i < 5; i++) {
-      const code = newCode();
-      if (this.sql.exec("SELECT 1 FROM invites WHERE code=?", code).toArray().length) continue;
-      const expires = now + INVITE_DAYS * 86_400_000;
-      this.sql.exec("INSERT INTO invites(code, note, level, max_servers, daily_limit, created, expires) VALUES(?,?,?,?,?,?,?)",
-        code, note, level, max, limit, now, expires);
-      return { code, note, level, maxServers: max, dailyLimit: limit, expires };
-    }
-    return { error: "Try again.", status: 500 };
-  }
-
-  cancelInvite(code, now) {
-    this.bump(now);
-    const c = cleanCode(code);
-    this.sql.exec("DELETE FROM invites WHERE replace(code,'-','')=? AND used IS NULL AND mod_used IS NULL", c);
-    // Half used (e.g. the app joined): just stop the other half from joining.
-    this.sql.exec("UPDATE invites SET expires=? WHERE replace(code,'-','')=?", now - 1, c);
-    return { ok: true };
   }
 
   /** Changes one phone: {name, level, maxServers, dailyLimit, paused, resetCount}. Lowering max drops extra servers. */
@@ -1073,6 +1035,9 @@ export default {
     if (path === "/api/redeem" && req.method === "POST") {
       const body = await req.json().catch(() => null);
       if (!body || !cleanCode(body.code)) return json({ error: "Type the access code." }, 400);
+      // Phones never type codes any more (they ask, the owner approves). Only the chat mod uses a code:
+      // the one-time link code its own user's phone made (Link chat mod).
+      if (body.client !== "mod") return json({ error: "Access codes are no longer used. Update the app and request access." }, 410);
       const key = newDeviceKey();
       const r = await stub(env).redeem(body.code, await sha256(key), body.name, now, appVersion(req), body.client === "mod" ? "mod" : "app");
       return r.error ? reply(r) : json({ ...r, key });
@@ -1100,7 +1065,6 @@ export default {
       const body = req.method === "POST" || req.method === "PATCH" ? (await req.json().catch(() => null)) || {} : {};
       const edit = req.method === "PATCH" || req.method === "POST"; // POST too: Android's HttpURLConnection can't send PATCH
       if (path === "/api/admin" && req.method === "GET") return reply(await stub(env).adminList(now));
-      if (path === "/api/admin/invites" && req.method === "POST") return reply(await stub(env).createInvite(body, now));
       if (path === "/api/admin/credits" && req.method === "POST") return reply(await stub(env).setCredits(body.items, now));
       const cm = path.match(/^\/api\/admin\/chat\/([A-Za-z0-9_-]{1,40})$/);
       if (cm && req.method === "GET")
@@ -1109,7 +1073,6 @@ export default {
       const rq = path.match(/^\/api\/admin\/requests\/([A-Za-z0-9_-]{1,40})$/);
       if (rq && req.method === "POST") return reply(await stub(env).decideRequest(rq[1], body, now));
       const m = path.match(/^\/api\/admin\/(invites|devices)\/([A-Za-z0-9_-]{1,40})$/);
-      if (m && m[1] === "invites" && req.method === "DELETE") return reply(await stub(env).cancelInvite(m[2], now));
       if (m && m[1] === "devices" && edit) return reply(await stub(env).editDevice(m[2], body, now));
       if (m && m[1] === "devices" && req.method === "DELETE") return reply(await stub(env).removeDevice(m[2], now));
       return json({ error: "Not found" }, 404);
@@ -1142,7 +1105,7 @@ export default {
         if (!body) return json({ error: "Send JSON." }, 400);
         return ask("chatPost", body);
       }
-      return json({ error: "Not allowed with an access code." }, 403);
+      return json({ error: "Not allowed with this key." }, 403);
     }
 
     // Owner token (MC_TRACKER_TOKEN): the chat mod on the owner's PC, and older app versions.

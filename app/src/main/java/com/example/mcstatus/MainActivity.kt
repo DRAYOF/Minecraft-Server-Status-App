@@ -923,8 +923,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                 Spacer(Modifier.height(Gap.Block))
                 var joined by remember { mutableStateOf(Cloud.enabled(ctx)) }
                 var access by remember { mutableStateOf(Cloud.access(ctx)) }
-                var code by remember { mutableStateOf("") }
-                var cStatus by remember { mutableStateOf(Cloud.status(ctx)) }
+                    var cStatus by remember { mutableStateOf(Cloud.status(ctx)) }
                 var cError by remember { mutableStateOf<String?>(null) }
                 var cBusy by remember { mutableStateOf(false) }
                 fun refresh() {
@@ -933,8 +932,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                 // A new phone asks the owner for access by itself; the owner approves it in the Access Dashboard.
                 val req by AccessRequest.state
                 LaunchedEffect(req) { refresh() } // the key arrived (or the answer changed)
-                var useCode by remember { mutableStateOf(false) }
-                if (!joined && !useCode) {
+                if (!joined) {
                     when (req) {
                         AccessRequest.PENDING -> {
                             Row(Modifier.fillMaxWidth().height(Gap.Row), verticalAlignment = Alignment.CenterVertically) {
@@ -968,37 +966,6 @@ fun SettingsScreen(onBack: () -> Unit) {
                             }
                         }
                     }
-                    TextButton(onClick = { useCode = true; cError = null }) { Text("Have an access code?", color = Dim) }
-                } else if (!joined) {
-                    OutlinedTextField(
-                        code, { v -> code = v.uppercase().filter { it.isLetterOrDigit() || it == '-' || it == ' ' }.take(20); cError = null },
-                        Modifier.fillMaxWidth(), singleLine = true,
-                        label = { Text("Access code") },
-                        placeholder = { Text("XXXX-XXXX-XXXX") },
-                        isError = cError != null,
-                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                            capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.Characters,
-                            keyboardType = androidx.compose.ui.text.input.KeyboardType.Password,
-                        ),
-                    )
-                    cError?.let {
-                        Spacer(Modifier.height(Gap.Line))
-                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    }
-                    Spacer(Modifier.height(Gap.Block))
-                    Button(
-                        onClick = {
-                            cBusy = true; cError = null
-                            scope.launch {
-                                val r = withContext(Dispatchers.IO) { runCatching { Cloud.redeem(ctx, code) } }
-                                r.onFailure { e -> if (!Cloud.enabled(ctx)) cError = if (e is Exception) Cloud.explain(e) else e.toString() }
-                                if (Cloud.enabled(ctx)) code = ""
-                                refresh()
-                                cBusy = false
-                            }
-                        },
-                        enabled = !cBusy && code.count { it.isLetterOrDigit() } >= 8, modifier = Modifier.fillMaxWidth(),
-                    ) { Text(if (cBusy) "Connecting…" else "Connect") }
                 } else {
                     val a = access
                     Row(Modifier.fillMaxWidth().height(Gap.Row), verticalAlignment = Alignment.CenterVertically) {

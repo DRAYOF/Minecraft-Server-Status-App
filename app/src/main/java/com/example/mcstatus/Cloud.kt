@@ -12,8 +12,8 @@ import java.net.URLEncoder
  * when the phone is off or the app was force-stopped. This downloads its sessions; [Sessions.history]
  * combines them with the phone's own, counting overlapping time once.
  *
- * Joining needs a one-time access code from the tracker's owner. The app swaps it for this phone's
- * own access key ("dk_..."), kept encrypted in [Vault]. The app itself holds no password or token:
+ * Joining: the phone asks for access by itself ([AccessRequest]); once the owner approves it in the
+ * dashboard, the phone gets its own access key ("dk_..."), kept encrypted in [Vault]. No codes are typed. The app itself holds no password or token:
  * the tracker address below is public and useless without a key.
  * Sync status and what this phone may do live in "cloud" prefs (not in backups, and writing them
  * doesn't wake the background watcher, which listens to "mc").
@@ -90,27 +90,12 @@ object Cloud {
 
     /**
      * One-time cleanup: older versions kept a tracker address and token in the "mc" prefs (and so in
-     * backup files). Those are removed; this version only uses an access code.
+     * backup files). Those are removed; this version gets its key by asking the owner.
      */
     fun scrubOld(ctx: Context) {
         val mc = ctx.getSharedPreferences("mc", 0)
         if (mc.contains("cloud_url") || mc.contains("cloud_token") || mc.contains("chat_url") || mc.contains("chat_token"))
             mc.edit().remove("cloud_url").remove("cloud_token").remove("chat_url").remove("chat_token").apply()
-    }
-
-    /** Swaps a one-time access code for this phone's own key, then syncs. Throws with a plain-English message. */
-    fun redeem(ctx: Context, code: String) {
-        val clean = code.uppercase().filter { it in 'A'..'Z' || it in '0'..'9' }
-        require(clean.length >= 8) { "Type the access code." }
-        val name = listOf(android.os.Build.MANUFACTURER, android.os.Build.MODEL).filter { it.isNotBlank() }
-            .distinct().joinToString(" ").take(40)
-        val r = JSONObject(call("POST", "$URL/api/redeem", "", JSONObject().put("code", clean).put("name", name).toString()))
-        val key = r.getString("key")
-        require(key.startsWith("dk_")) { "The tracker answered strangely. Try again." }
-        Vault.put(ctx, KEY, key)
-        cloud(ctx).edit().clear().apply()
-        saveAccess(ctx, r)
-        sync(ctx)
     }
 
     /** Saves a key the owner approved for this phone (no code typed), then syncs. */
@@ -154,7 +139,7 @@ object Cloud {
         try {
             val base = url(ctx)
             val token = token(ctx)
-            require(token.startsWith("dk_")) { "Type an access code first." }
+            require(token.startsWith("dk_")) { "Request access first." }
             // Servers with "Record history" on are the ones the tracker watches.
             // Bedrock servers answer over UDP only, which Cloudflare Workers can't send, so the phone tracks those itself.
             val watch = ServerStore.load(ctx).filter { it.record && !it.isBedrock }.map { key(it.address) }.distinct()
@@ -233,7 +218,7 @@ object Cloud {
                 throw IllegalStateException(
                     when {
                         msg != null -> msg
-                        code == 401 -> "The tracker didn't accept this phone. Ask the owner for a new access code."
+                        code == 401 -> "The tracker didn't accept this phone. Request access again in Settings."
                         else -> "The tracker answered with error $code. Try again later."
                     }
                 )
