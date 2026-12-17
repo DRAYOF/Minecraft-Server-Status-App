@@ -17,6 +17,12 @@
 //   GET    /                         -> plain "running" text, no data
 //   POST   /api/redeem               -> no token: {"code","name","client"} -> {"key", level, maxServers, ...}.
 //                                       Each code works once for the app and once for the chat mod (client "mod").
+//   POST   /api/request              -> no token: {"name","poll"} -> {"id"}. A new phone asks for access by itself (no code to
+//                                       type). Nothing is given until the owner approves it in the dashboard.
+//   POST   /api/request/status       -> no token: {"id","poll"} -> {"status":"pending"|"denied"} or, once approved, the
+//                                       phone's key ({"status":"approved","key",...}) exactly once. "poll" is a secret only
+//                                       that phone knows (the Worker keeps its hash), so nobody else can pick the key up.
+//   POST   /api/mod-code             -> phone (read/full): a one-time code (1 day) that links this user's chat mod
 //   GET    /api/me                   -> phone: its level, limits and requests used today
 //   (GET /api/sessions with ?v=<change number the phone has> also returns "access" {level, limits, settings}
 //    once whenever the owner changed something, so changes reach the phone with no extra request.)
@@ -29,6 +35,7 @@
 //                                       chat their own mod sent; app messages only go to their own mod.
 //   POST   /api/chat/send            -> phone (full) or owner: {"text","server"}: a line or /command to send as the player
 //   GET    /api/admin                -> admin: codes, phones (with request stats), server counts
+//   POST   /api/admin/requests/ID    -> admin: {"approve":true,"name","level","maxServers","dailyLimit"} or {"approve":false}
 //   POST   /api/admin/invites        -> admin: {"note","level","maxServers","dailyLimit"} -> a new one-time code (7 days)
 //   DELETE /api/admin/invites/CODE   -> admin: cancel an unused code
 //   POST   /api/admin/devices/ID     -> admin (PATCH also works): {"name","level","maxServers","dailyLimit","paused","resetCount",
@@ -66,6 +73,8 @@ const CHAT_MAX_TEXT = 1024;         // characters per line
 const INVITE_DAYS = 7;              // an unused invite code stops working after this many days
 const INVITE_MAX_OPEN = 20;         // unused codes at once
 const DEVICE_MAX = 20;              // invited phones at once
+const REQUEST_MAX = 30;             // access requests waiting for the owner at once (stops spam)
+const REQUEST_DAYS = 14;            // an unanswered request is dropped after this many days
 const DEVICE_TOUCH_MS = 10 * 60_000; // refresh a phone's "last seen" at most this often (saves row writes)
 const OWNER = "owner";              // device id used for the owner's own server list
 // Letters and digits that can't be mixed up when read out (no 0/O, 1/I/L).
@@ -337,6 +346,13 @@ export class Tracker extends DurableObject {
     if (!dcols9.includes("mod_force")) this.sql.exec("ALTER TABLE devices ADD COLUMN mod_force TEXT");
     const icols = this.sql.exec("PRAGMA table_info(invites)").toArray().map((c) => c.name);
     if (!icols.includes("mod_used")) this.sql.exec("ALTER TABLE invites ADD COLUMN mod_used INTEGER");
+    // v10: phones ask for access by themselves; the owner approves or denies in the dashboard. The key is only
+    // made when the approved phone picks it up (so it's never stored, only its hash in devices).
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS access_requests (
+        id TEXT PRIMARY KEY, poll_hash TEXT NOT NULL, name TEXT, app TEXT, created INTEGER NOT NULL, seen INTEGER,
+        status TEXT NOT NULL DEFAULT 'pending', level TEXT, max_servers INTEGER, daily_limit INTEGER, decided INTEGER);
+    `);
     // First start with v4: the servers watched so far are the owner's.
     if (!this.sql.exec("SELECT COUNT(*) AS n FROM device_servers").one().n)
       this.sql.exec("INSERT OR IGNORE INTO device_servers(device, address) SELECT ?, address FROM servers", OWNER);
@@ -475,6 +491,7 @@ export class Tracker extends DurableObject {
       return r;
     }
     if (op === "usage") return this.usage(now, true);
+    if (op === "modCode") return this.modCode(d, now);
     if (op === "chatGet") {
       if (d.level === "play") return { error: CHAT_NOT_ALLOWED, status: 403 };
       return this.chatGet(args.after, now, args.fast, args.every, true, d.id);
@@ -531,6 +548,75 @@ export class Tracker extends DurableObject {
     return { ok: true, ...Tracker.me(d, this.deviceToday(d.id, now)), credits: isMod ? [] : this.credits() };
   }
 
+  // ---------- access requests (no code: the phone asks, the owner approves) ----------
+
+  requestAccess(pollHash, name, now, app) {
+    this.bump(now);
+    this.sql.exec("DELETE FROM access_requests WHERE status<>'approved' AND created < ?", now - REQUEST_DAYS * 86_400_000);
+    const open = this.sql.exec("SELECT COUNT(*) AS n FROM access_requests WHERE status='pending'").one().n;
+    if (open >= REQUEST_MAX) return { error: "The tracker has too many requests waiting. Try again later.", status: 429 };
+    const id = "r" + b64url(crypto.getRandomValues(new Uint8Array(9)));
+    this.sql.exec("INSERT INTO access_requests(id, poll_hash, name, app, created, seen) VALUES(?,?,?,?,?,?)",
+      id, pollHash, String(name || "").trim().slice(0, 40) || "Phone", app || null, now, now);
+    return { id, status: "pending" };
+  }
+
+  /** The phone checking on its request. Approved: makes the device and returns its key hash slot (key made by the caller). */
+  requestStatus(id, pollHash, keyHash, now, app) {
+    this.bump(now);
+    const r = this.sql.exec("SELECT * FROM access_requests WHERE id=?", String(id || "")).toArray()[0];
+    if (!r || r.poll_hash !== pollHash) return { error: "No such request. Ask again.", status: 404, gone: true };
+    if (r.status === "denied") {
+      this.sql.exec("DELETE FROM access_requests WHERE id=?", r.id);
+      return { status: "denied" };
+    }
+    if (r.status !== "approved") {
+      this.sql.exec("UPDATE access_requests SET seen=?, app=? WHERE id=?", now, app || r.app, r.id);
+      return { status: "pending" };
+    }
+    if (this.sql.exec("SELECT COUNT(*) AS n FROM devices").one().n >= DEVICE_MAX)
+      return { status: "pending" }; // tracker full: stays approved, picked up once there's room
+    const did = "d" + b64url(crypto.getRandomValues(new Uint8Array(6)));
+    this.sql.exec("INSERT INTO devices(id, key_hash, name, level, max_servers, daily_limit, created, seen, app) VALUES(?,?,?,?,?,?,?,?,?)",
+      did, keyHash, r.name || "Phone", r.level || "play", r.max_servers ?? DEVICE_SERVERS, r.daily_limit || 0, now, now, app || r.app || null);
+    this.sql.exec("DELETE FROM access_requests WHERE id=?", r.id); // the key is handed over once only
+    const d = this.sql.exec("SELECT * FROM devices WHERE id=?", did).one();
+    return { status: "approved", ...Tracker.me(d, 0), credits: this.credits() };
+  }
+
+  decideRequest(id, body, now) {
+    this.bump(now);
+    const r = this.sql.exec("SELECT * FROM access_requests WHERE id=?", id).toArray()[0];
+    if (!r) return { error: "That request is gone.", status: 404 };
+    if (!body.approve) {
+      this.sql.exec("UPDATE access_requests SET status='denied', decided=? WHERE id=?", now, id);
+      return { ok: true };
+    }
+    const level = LEVELS.includes(body.level) ? body.level : "play";
+    const max = clampInt(body.maxServers, 0, TOTAL_SERVERS, level === "full" ? MAX_SERVERS : DEVICE_SERVERS);
+    const limit = clampInt(body.dailyLimit, 0, DAILY_LIMIT, 0);
+    const name = String(body.name || "").trim().slice(0, 40) || r.name;
+    this.sql.exec("UPDATE access_requests SET status='approved', level=?, max_servers=?, daily_limit=?, name=?, decided=? WHERE id=?",
+      level, max, limit, name, now, id);
+    return { ok: true };
+  }
+
+  /** A one-time code the user types into their chat mod (/mcserverstatus key ...), so no code is made by hand. */
+  modCode(d, now) {
+    if (d.level === "play") return { error: "This access doesn't include game chat.", status: 403 };
+    this.sql.exec("DELETE FROM invites WHERE device=? AND mod_used IS NULL AND note='(mod link)'", d.id);
+    for (let i = 0; i < 5; i++) {
+      const code = newCode();
+      if (this.sql.exec("SELECT 1 FROM invites WHERE code=?", code).toArray().length) continue;
+      const expires = now + 86_400_000;
+      // Already "used" by the app, so it only works for the chat mod, and only for this user.
+      this.sql.exec("INSERT INTO invites(code, note, level, max_servers, daily_limit, created, expires, used, device) VALUES(?,?,?,?,?,?,?,?,?)",
+        code, "(mod link)", d.level, d.max_servers, d.daily_limit, now, expires, now, d.id);
+      return { code, expires };
+    }
+    return { error: "Try again.", status: 500 };
+  }
+
   // ---------- owner's dashboard (ADMIN secret) ----------
 
   adminList(now) {
@@ -545,11 +631,14 @@ export class Tracker extends DurableObject {
       maxServers: TOTAL_SERVERS,
       watched: [...new Set(servers.map((s) => s.address))].length,
       ownerServers: servers.filter((s) => s.device === OWNER).map((s) => s.address),
+      requests: this.sql.exec(
+        "SELECT id, name, app, created, seen, status FROM access_requests WHERE status<>'denied' AND created >= ? ORDER BY created",
+        now - REQUEST_DAYS * 86_400_000).toArray(),
       invites: this.sql.exec(
         "SELECT code, note, level, max_servers AS maxServers, daily_limit AS dailyLimit, created, expires, " +
         "used IS NOT NULL AS appJoined, mod_used IS NOT NULL AS modJoined FROM invites " +
         // still listed while a part can join: the app, or the chat mod (codes with chat access)
-        "WHERE expires >= ? AND (used IS NULL OR (mod_used IS NULL AND level <> 'play')) ORDER BY created DESC", now).toArray()
+        "WHERE expires >= ? AND note IS NOT '(mod link)' AND (used IS NULL OR (mod_used IS NULL AND level <> 'play')) ORDER BY created DESC", now).toArray()
         .map((r) => ({ ...r, appJoined: !!r.appJoined, modJoined: !!r.modJoined })),
       devices: this.sql.exec("SELECT * FROM devices ORDER BY created").toArray().map((d) => {
         const per = this.deviceDays(d.id);
@@ -989,6 +1078,19 @@ export default {
       return r.error ? reply(r) : json({ ...r, key });
     }
 
+    // A new phone asking for access (no code). The owner approves it in the dashboard; only then does the phone
+    // get a key, the next time it checks with its own secret "poll".
+    if ((path === "/api/request" || path === "/api/request/status") && req.method === "POST") {
+      const body = await req.json().catch(() => null);
+      const poll = String((body && body.poll) || "");
+      if (poll.length < 24 || poll.length > 100) return json({ error: "Bad request." }, 400);
+      const pollHash = await sha256(poll);
+      if (path === "/api/request") return reply(await stub(env).requestAccess(pollHash, body.name, now, appVersion(req)));
+      const key = newDeviceKey();
+      const r = await stub(env).requestStatus(body.id, pollHash, await sha256(key), now, appVersion(req));
+      return r.status === "approved" ? json({ ...r, key }) : reply(r);
+    }
+
     const got = bearer(req);
 
     // Owner's dashboard app: only the ADMIN secret. It can't read sessions or chat, only manage access.
@@ -1004,6 +1106,8 @@ export default {
       if (cm && req.method === "GET")
         return reply(await stub(env).adminChatGet(cm[1], url.searchParams.get("after"), now, url.searchParams.get("fast") === "1"));
       if (cm && req.method === "POST") return reply(await stub(env).adminChatSend(cm[1], body, now));
+      const rq = path.match(/^\/api\/admin\/requests\/([A-Za-z0-9_-]{1,40})$/);
+      if (rq && req.method === "POST") return reply(await stub(env).decideRequest(rq[1], body, now));
       const m = path.match(/^\/api\/admin\/(invites|devices)\/([A-Za-z0-9_-]{1,40})$/);
       if (m && m[1] === "invites" && req.method === "DELETE") return reply(await stub(env).cancelInvite(m[2], now));
       if (m && m[1] === "devices" && edit) return reply(await stub(env).editDevice(m[2], body, now));
@@ -1029,6 +1133,7 @@ export default {
       if (path === "/api/sessions" && req.method === "GET")
         return ask("sessions", { cursor: url.searchParams.get("cursor"), ver: url.searchParams.get("v") });
       if (path === "/api/usage" && req.method === "GET") return ask("usage", null);
+      if (path === "/api/mod-code" && req.method === "POST") return ask("modCode", null);
       if (path === "/api/chat" && req.method === "GET")
         return ask("chatGet", { after: url.searchParams.get("after"), fast: url.searchParams.get("fast") === "1", every: url.searchParams.get("every") });
       if (path === "/api/chat/send" && req.method === "POST") return ask("chatSend", (await req.json().catch(() => null)) || {});

@@ -138,6 +138,7 @@ class MainActivity : ComponentActivity() {
         Accent.init(this)
         Cloud.scrubOld(this)
         Tutorial.init(this)
+        AccessRequest.init(this)
         if (savedInstanceState == null) {
             handleIntent(intent)
             // Auto backup: every app open by default; otherwise make sure the next timed one is planned.
@@ -309,6 +310,17 @@ fun App() {
             hadMiss = miss
             refreshing = false
             delay(SettingsStore.load(ctx).uiRefreshSec * 1000L)
+        }
+    }
+
+    // No access yet: ask the owner once by itself, then check for the answer every 30 s while the app is open.
+    val reqState by AccessRequest.state
+    LaunchedEffect(fg, reqState) {
+        if (!fg) return@LaunchedEffect
+        withContext(Dispatchers.IO) { AccessRequest.askOnce(ctx) }
+        while (AccessRequest.state.value == AccessRequest.PENDING) {
+            if (withContext(Dispatchers.IO) { runCatching { AccessRequest.check(ctx) }.getOrDefault(false) }) histTick++
+            delay(30_000L)
         }
     }
 
@@ -918,7 +930,46 @@ fun SettingsScreen(onBack: () -> Unit) {
                 fun refresh() {
                     joined = Cloud.enabled(ctx); access = Cloud.access(ctx); cStatus = Cloud.status(ctx); cloudOn = Cloud.synced(ctx)
                 }
-                if (!joined) {
+                // A new phone asks the owner for access by itself; the owner approves it in the Access Dashboard.
+                val req by AccessRequest.state
+                LaunchedEffect(req) { refresh() } // the key arrived (or the answer changed)
+                var useCode by remember { mutableStateOf(false) }
+                if (!joined && !useCode) {
+                    when (req) {
+                        AccessRequest.PENDING -> {
+                            Row(Modifier.fillMaxWidth().height(Gap.Row), verticalAlignment = Alignment.CenterVertically) {
+                                Text("Waiting for approval", Modifier.weight(1f).padding(end = Gap.Block))
+                                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Accent.color)
+                            }
+                            OutlinedButton(
+                                onClick = { AccessRequest.cancel(ctx) }, modifier = Modifier.fillMaxWidth(),
+                                border = BorderStroke(1.dp, LineColor),
+                            ) { Text("Cancel request") }
+                        }
+                        else -> {
+                            if (req == AccessRequest.DENIED) {
+                                Text("Request declined", color = Dim)
+                                Spacer(Modifier.height(Gap.Block))
+                            }
+                            Button(
+                                onClick = {
+                                    cBusy = true; cError = null
+                                    scope.launch {
+                                        val r = withContext(Dispatchers.IO) { runCatching { AccessRequest.ask(ctx) } }
+                                        r.onFailure { e -> cError = if (e is Exception) Cloud.explain(e) else e.toString() }
+                                        cBusy = false
+                                    }
+                                },
+                                enabled = !cBusy, modifier = Modifier.fillMaxWidth(),
+                            ) { Text(if (cBusy) "Sending…" else if (req == AccessRequest.DENIED) "Ask again" else "Request access") }
+                            cError?.let {
+                                Spacer(Modifier.height(Gap.Line))
+                                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+                    TextButton(onClick = { useCode = true; cError = null }) { Text("Have an access code?", color = Dim) }
+                } else if (!joined) {
                     OutlinedTextField(
                         code, { v -> code = v.uppercase().filter { it.isLetterOrDigit() || it == '-' || it == ' ' }.take(20); cError = null },
                         Modifier.fillMaxWidth(), singleLine = true,
@@ -991,7 +1042,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                     if (confirmDisconnect) AlertDialog(
                         onDismissRequest = { confirmDisconnect = false },
                         title = { Text("Disconnect?") },
-                        text = { Text("You'll need a new access code to connect again. Saved history stays.") },
+                        text = { Text("You'll need to ask for access again. Saved history stays.") },
                         confirmButton = {
                             TextButton(onClick = { Cloud.disconnect(ctx); confirmDisconnect = false; refresh() }) { Text("Disconnect") }
                         },
@@ -1021,6 +1072,40 @@ fun SettingsScreen(onBack: () -> Unit) {
                 Spacer(Modifier.height(Gap.Item))
                 ChoiceRow(listOf(5 to "5m", 10 to "10m", 30 to "30m", 0 to "Never"), cfg.chatIdleMin, locked = idleSet) {
                     set(cfg.copy(chatIdleMin = it))
+                }
+                // The chat mod joins with a one-time code this phone makes (no code from the owner needed).
+                var modCode by remember { mutableStateOf<String?>(null) }
+                var modBusy by remember { mutableStateOf(false) }
+                Spacer(Modifier.height(Gap.Block))
+                OutlinedButton(
+                    onClick = {
+                        modBusy = true
+                        scope.launch {
+                            val r = withContext(Dispatchers.IO) { runCatching { Cloud.modCode(ctx) } }
+                            r.onSuccess { modCode = it }.onFailure { toast(if (it is Exception) Cloud.explain(it) else it.toString()) }
+                            modBusy = false
+                        }
+                    },
+                    enabled = !modBusy, modifier = Modifier.fillMaxWidth(), border = BorderStroke(1.dp, LineColor),
+                ) { Text(if (modBusy) "…" else "Link chat mod") }
+                modCode?.let { c ->
+                    AlertDialog(
+                        onDismissRequest = { modCode = null },
+                        containerColor = PanelColor, titleContentColor = White, textContentColor = White,
+                        title = { Text("Link chat mod") },
+                        text = {
+                            Column {
+                                Text("Type in game:", color = Dim)
+                                Spacer(Modifier.height(Gap.Item))
+                                androidx.compose.foundation.text.selection.SelectionContainer {
+                                    Text("/mcserverstatus key $c", style = MaterialTheme.typography.titleMedium)
+                                }
+                                Spacer(Modifier.height(Gap.Item))
+                                Text("Works once, for 24 hours.", style = MaterialTheme.typography.bodySmall, color = Dim)
+                            }
+                        },
+                        confirmButton = { TextButton(onClick = { modCode = null }) { Text("Done") } },
+                    )
                 }
             }
         }
@@ -1299,7 +1384,8 @@ private fun settingsSummary(id: String, cfg: AppSettings, cloudOn: Boolean): Str
             .let { if (it == 0) "All off" else "$it of 4 on" } + if (cfg.quietOn) " · Quiet hours" else ""
         "look" -> (if (Accent.tribute) "Tribute" else Accent.presets[Accent.index.intValue.coerceIn(0, Accent.presets.lastIndex)].first) +
             " · " + if (cfg.use24h) "24-hour" else "12-hour"
-        "tracker" -> if (cloudOn) "Connected" else if (Cloud.enabled(ctx)) "Not synced yet" else "Not connected"
+        "tracker" -> if (cloudOn) "Connected" else if (Cloud.enabled(ctx)) "Not synced yet"
+            else if (AccessRequest.state.value == AccessRequest.PENDING) "Waiting for approval" else "Not connected"
         "battery" -> "Checks every " + when {
             cfg.intervalSec < 60 -> "${cfg.intervalSec}s"
             else -> "${cfg.intervalSec / 60}m"

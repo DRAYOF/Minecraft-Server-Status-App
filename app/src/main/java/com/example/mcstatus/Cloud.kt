@@ -69,7 +69,7 @@ object Cloud {
      * Access and owner-set settings. They arrive with redeem, and then only with a normal sync when the owner
      * changed something in the dashboard (the phone sends the change number it has; no extra requests).
      */
-    private fun saveAccess(ctx: Context, r: JSONObject) {
+    internal fun saveAccess(ctx: Context, r: JSONObject) {
         cloud(ctx).edit().putString("name", r.optString("name")).putString("level", r.optString("level", "play"))
             .putInt("max", r.optInt("maxServers", 2)).putInt("limit", r.optInt("dailyLimit", 0))
             .putInt("used", r.optInt("usedToday", 0)).putBoolean("paused", r.optBoolean("paused"))
@@ -112,6 +112,18 @@ object Cloud {
         saveAccess(ctx, r)
         sync(ctx)
     }
+
+    /** Saves a key the owner approved for this phone (no code typed), then syncs. */
+    fun connectWithKey(ctx: Context, key: String, r: JSONObject) {
+        Vault.put(ctx, KEY, key)
+        cloud(ctx).edit().clear().apply()
+        saveAccess(ctx, r)
+        runCatching { sync(ctx) }
+    }
+
+    /** A one-time code for this user's chat mod (typed in game: /mcserverstatus key CODE). */
+    fun modCode(ctx: Context): String =
+        JSONObject(call("POST", "$URL/api/mod-code", token(ctx), "{}")).getString("code")
 
     /** Forgets this phone's access key. A new code is needed to join again. */
     fun disconnect(ctx: Context) {
