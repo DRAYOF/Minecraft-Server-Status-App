@@ -31,7 +31,7 @@ object Backup {
     /** Replaces all current data with the backup. Throws if the file isn't an MC Status backup. */
     fun import(ctx: Context, text: String) {
         val o = JSONObject(text)
-        require(o.optString("app") == "mcstatus") { "This isn't an MC Status backup file." }
+        require(o.optString("app") == "mcstatus") { "This isn't a BlockPulse backup file." }
         require(o.optInt("format", 0) in 1..FORMAT) { "This backup is from a newer version of the app. Update the app first." }
         val prefs = o.getJSONObject("prefs")
         val e = ctx.getSharedPreferences("mc", 0).edit().clear()
@@ -64,7 +64,7 @@ object AutoBackup {
     const val MODE_OPEN = 0
     const val MODE_DAILY = 1
     const val MODE_EVERY = 2
-    const val FOLDER = "MC Status"
+    const val FOLDER = "BlockPulse"
     private const val KEEP = 7
     private const val REQ = 4301
 

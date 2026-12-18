@@ -24,6 +24,8 @@ data class CloudUsage(val today: Int, val yesterday: Int, val limit: Int, val re
 /** What the owner allows this phone: playtime only, + read game chat, or full (+ send chat). */
 data class Access(
     val name: String, val level: String, val maxServers: Int, val dailyLimit: Int, val usedToday: Int, val paused: Boolean,
+    /** "sub" = paid with the monthly subscription, "free" = the owner gave free access. */
+    val plan: String = "free",
 ) {
     val chat get() = level == "read" || level == "full"
     val send get() = level == "full"
@@ -59,8 +61,11 @@ object Cloud {
         val c = cloud(ctx)
         if (!enabled(ctx) || !c.contains("level")) return null
         return Access(c.getString("name", "") ?: "", c.getString("level", "play") ?: "play", c.getInt("max", 2),
-            c.getInt("limit", 0), c.getInt("used", 0), c.getBoolean("paused", false))
+            c.getInt("limit", 0), c.getInt("used", 0), c.getBoolean("paused", false), c.getString("plan", "free") ?: "free")
     }
+
+    /** Connected through a subscription that has run out (cancelled and past its end, or the payment failed). */
+    fun subEnded(ctx: Context) = enabled(ctx) && cloud(ctx).getBoolean("ended", false)
     /** Chat button and Game chat settings: only for codes that include chat. */
     fun chatAllowed(ctx: Context) = synced(ctx) && access(ctx)?.chat == true
     fun sendAllowed(ctx: Context) = synced(ctx) && access(ctx)?.send == true
@@ -74,6 +79,7 @@ object Cloud {
             .putInt("max", r.optInt("maxServers", 2)).putInt("limit", r.optInt("dailyLimit", 0))
             .putInt("used", r.optInt("usedToday", 0)).putBoolean("paused", r.optBoolean("paused"))
             .putInt("ver", r.optInt("ver", 0))
+            .putString("plan", r.optString("plan", "free")).putBoolean("ended", false)
             .putString("forced", (r.optJSONObject("settings") ?: JSONObject()).toString())
             .apply { r.optJSONArray("credits")?.let { putString("credits", it.toString()) } }.apply()
     }
@@ -104,6 +110,38 @@ object Cloud {
         cloud(ctx).edit().clear().apply()
         saveAccess(ctx, r)
         runCatching { sync(ctx) }
+    }
+
+    /**
+     * Hands a Google Play purchase to the tracker. The tracker checks it with Google and answers with this phone's key.
+     * Sends the phone's current key too (if any), so a renewed or restarted subscription keeps the same user.
+     */
+    fun subscribe(ctx: Context, purchaseToken: String) {
+        val name = listOf(android.os.Build.MANUFACTURER, android.os.Build.MODEL).filter { it.isNotBlank() }
+            .distinct().joinToString(" ").take(40)
+        val body = JSONObject().put("purchaseToken", purchaseToken).put("product", Billing.PRODUCT)
+            .put("appId", AppId.get(ctx)).put("name", name)
+        val r = JSONObject(call("POST", "$URL/api/subscribe", if (enabled(ctx)) token(ctx) else "", body.toString()))
+        val key = r.optString("key")
+        if (key.startsWith("dk_")) connectWithKey(ctx, key, r) else saveAccess(ctx, r)
+        AccessRequest.cancel(ctx) // no need to wait for the owner any more
+    }
+
+    /** False when the tracker has no room for new subscribers right now (so nobody pays for nothing). */
+    fun openForSubscribers(): Boolean = runCatching {
+        JSONObject(call("GET", "$URL/api/plan", "", null)).optBoolean("open", true)
+    }.getOrDefault(true)
+
+    /**
+     * Deletes everything the tracker keeps for this phone (its access, its servers' link to it, its chat, usage counts)
+     * and forgets the key. Saved history on the phone stays.
+     */
+    fun deleteCloudData(ctx: Context) {
+        if (enabled(ctx)) {
+            try { call("DELETE", "$URL/api/me", token(ctx), null) } catch (e: AccessGone) { /* already gone */ }
+        }
+        AccessRequest.forget(ctx)
+        disconnect(ctx)
     }
 
     /** A one-time code for this user's chat mod (typed in game: /mcserverstatus key CODE). */
@@ -177,6 +215,7 @@ object Cloud {
         } catch (e: Exception) {
             // The owner revoked this phone: forget the key so the code box shows again.
             if (e is AccessGone) disconnect(ctx)
+            if (e is SubscriptionEnded) cloud(ctx).edit().putBoolean("ended", true).apply()
             if (e.message == PAUSED_MSG) cloud(ctx).edit().putBoolean("paused", true).apply()
             setStatus(ctx, "Sync failed: " + explain(e))
             throw e
@@ -215,6 +254,7 @@ object Cloud {
                 val o = runCatching { JSONObject(text) }.getOrNull()
                 val msg = o?.optString("error")?.ifBlank { null }
                 if (code == 401 && o?.optBoolean("gone") == true) throw AccessGone(msg ?: "This phone's access was removed.")
+                if (code == 402) throw SubscriptionEnded(msg ?: "Your subscription has ended.")
                 throw IllegalStateException(
                     when {
                         msg != null -> msg
@@ -232,3 +272,6 @@ object Cloud {
 
 /** The owner revoked this phone's access key. */
 class AccessGone(message: String) : IllegalStateException(message)
+
+/** This phone's subscription ran out. The key is kept, so subscribing again reconnects the same user. */
+class SubscriptionEnded(message: String) : IllegalStateException(message)

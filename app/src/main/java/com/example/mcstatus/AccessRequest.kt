@@ -5,8 +5,9 @@ import androidx.compose.runtime.mutableStateOf
 import org.json.JSONObject
 
 /**
- * No codes to type: a new phone asks the tracker for access by itself, the owner approves (or denies) it in the
- * Access Dashboard, and only then does the phone get its key, the next time it checks.
+ * No codes to type: every new install asks the tracker for access by itself (with its App ID), so it shows up in the
+ * Access Dashboard, where the owner can search for it and give it free access (e.g. testers). Everyone else gets access
+ * by subscribing ([Billing]). Approved phones get their key the next time they check.
  *
  * The phone makes a random secret ("poll", kept in the Vault); the tracker keeps only its hash, so only this
  * phone can pick up the key. Checking happens only while the app is open.
@@ -19,6 +20,12 @@ object AccessRequest {
     /** Compose state, so Settings updates as soon as the answer comes in. */
     val state = mutableStateOf(NONE)
 
+    /**
+     * True until the user has answered the first-run notice. Nothing is sent before they tap Allow
+     * (Google Play's prominent disclosure rule and Singapore's PDPA consent / notification obligations).
+     */
+    val askConsent = mutableStateOf(false)
+
     private const val POLL = "req_poll"
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("access_req", 0)
 
@@ -30,6 +37,15 @@ object AccessRequest {
             p.getBoolean("denied", false) -> DENIED
             else -> NONE
         }
+        askConsent.value = !Cloud.enabled(ctx) && !p.getBoolean("asked", false) && !p.contains("consent")
+    }
+
+    /** The user's answer to the first-run notice. Allow sends the request now; Not now sends nothing. */
+    fun consent(ctx: Context, yes: Boolean) {
+        val app = ctx.applicationContext
+        prefs(app).edit().putBoolean("consent", yes).apply { if (!yes) putBoolean("asked", true) }.apply()
+        askConsent.value = false
+        if (yes) Thread { runCatching { ask(app) } }.start()
     }
 
     private fun name() = listOf(android.os.Build.MANUFACTURER, android.os.Build.MODEL).filter { it.isNotBlank() }
@@ -37,6 +53,7 @@ object AccessRequest {
 
     /** Sends a request to the owner. Throws with a plain-English message. */
     fun ask(ctx: Context) {
+        prefs(ctx).edit().putBoolean("consent", true).apply() // tapping Request is the user's own choice
         val poll = "p_" + java.util.UUID.randomUUID().toString().replace("-", "") +
             java.util.UUID.randomUUID().toString().replace("-", "")
         val r = JSONObject(Cloud.call("POST", "${Cloud.URL}/api/request", "",
@@ -49,6 +66,7 @@ object AccessRequest {
     /** First start: ask once by itself, so a new user never has to type anything. */
     fun askOnce(ctx: Context) {
         if (Cloud.enabled(ctx) || prefs(ctx).getBoolean("asked", false)) return
+        if (!prefs(ctx).getBoolean("consent", false)) return // only after Allow on the first-run notice
         runCatching { ask(ctx) }
     }
 
@@ -80,6 +98,18 @@ object AccessRequest {
 
     /** Stops waiting (the request stays on the dashboard until it's answered or expires). */
     fun cancel(ctx: Context) = clear(ctx)
+
+    /** Deletes this phone's waiting request on the tracker too (Delete my cloud data). Best effort. */
+    fun forget(ctx: Context) {
+        val id = prefs(ctx).getString("id", null)
+        if (id != null) runCatching {
+            Cloud.call("POST", "${Cloud.URL}/api/request/cancel", "",
+                JSONObject().put("id", id).put("poll", Vault.get(ctx, POLL)).toString())
+        }
+        clear(ctx)
+        // Asked once already: don't send a new request by itself after the user deleted their data.
+        prefs(ctx).edit().putBoolean("asked", true).apply()
+    }
 
     private fun clear(ctx: Context) {
         Vault.put(ctx, POLL, null)

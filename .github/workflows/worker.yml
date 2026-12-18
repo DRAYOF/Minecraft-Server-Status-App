@@ -1,6 +1,7 @@
 name: Deploy playtime tracker
 # Deploys the Cloudflare Worker in /worker. Runs when worker files change on main, or by hand
 # (Actions > Deploy playtime tracker > Run workflow). Needs three repository secrets, see README,
+# optional PLAY_SERVICE_ACCOUNT (Google Play subscriptions),
 # plus MC_ADMIN_PASSWORD (16+ characters) for the Access Dashboard app.
 on:
   workflow_dispatch:
@@ -42,3 +43,29 @@ jobs:
         env:
           TOKEN: ${{ secrets.MC_TRACKER_TOKEN }}
           ADMIN: ${{ secrets.MC_ADMIN_PASSWORD }}
+      # Google Play subscriptions: the service account key the tracker uses to check purchases with Google.
+      # Optional: without it, Subscribe in the app answers "not set up yet" and everything else works as before.
+      - name: Play subscription key
+        env:
+          SA: ${{ secrets.PLAY_SERVICE_ACCOUNT }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        working-directory: worker
+        run: |
+          if [ -z "$SA" ]; then
+            echo "::warning::PLAY_SERVICE_ACCOUNT secret not set, so subscriptions stay off (see the Play Store guide)."
+            exit 0
+          fi
+          printf '%s' "$SA" | npx --yes wrangler@4 secret put PLAY_SERVICE_ACCOUNT
+      # Privacy page: developer name and contact (Data Protection Officer) email. Optional GitHub secrets, kept out of git.
+      - name: Privacy page contact
+        env:
+          DEV_NAME: ${{ secrets.DEVELOPER_NAME }}
+          DEV_MAIL: ${{ secrets.CONTACT_EMAIL }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        working-directory: worker
+        run: |
+          [ -n "$DEV_NAME" ] && printf '%s' "$DEV_NAME" | npx --yes wrangler@4 secret put DEVELOPER_NAME
+          [ -n "$DEV_MAIL" ] && printf '%s' "$DEV_MAIL" | npx --yes wrangler@4 secret put CONTACT_EMAIL
+          [ -n "$DEV_NAME" ] && [ -n "$DEV_MAIL" ] || echo "::warning::Add DEVELOPER_NAME and CONTACT_EMAIL secrets for the privacy page (Google Play and PDPA need them)."
