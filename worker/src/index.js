@@ -79,6 +79,7 @@ const CHAT_MAX_TEXT = 1024;         // characters per line
 const DEVICE_MAX = 500;             // users at once (free + subscribers). Past this, nobody new gets in (Subscribe shows "Full").
 const REQUEST_MAX = 5000;           // access requests waiting at once. Every install asks by itself, so this is large.
 const REQUEST_DAYS = 14;            // a declined request is forgotten after this many days
+const MIN_REQUEST_APP = "2.5.1";    // oldest app version that may ask for access (BlockPulse); older MC Status builds can't
 const REQUEST_IDLE_DAYS = 180;      // a waiting request whose app hasn't checked in this long is deleted (PDPA retention)
 const SUB_RECHECK_MS = 30 * 60_000; // a subscription past its end is asked about again at most this often
 const DEVICE_TOUCH_MS = 10 * 60_000; // refresh a phone's "last seen" at most this often (saves row writes)
@@ -491,6 +492,9 @@ export class Tracker extends DurableObject {
     const d = this.device(hash, now, app);
     if (!d) return { error: "This access was removed. Request access again in the app.", status: 401, gone: true };
     const mod = d.client === "mod";
+    // Old app versions (MC Status before BlockPulse 2.5.1) are cut off, even with a working key. The chat mod isn't.
+    if (!mod && !versionAtLeast(app, MIN_REQUEST_APP))
+      return { error: "This version is no longer supported. Install BlockPulse from Google Play.", status: 426 };
     // Usage is counted per user (phone + chat mod together); "mod" = posts from the chat mod.
     const kind = mod ? "mod" : op.startsWith("chat") ? "chat" : op === "sessions" ? "sync" : "other";
     this.countDevice(d.id, kind, now);
@@ -1129,6 +1133,17 @@ function same(got, secret) {
 const reply = (r) => (r && r.error ? json({ error: r.error, gone: !!r.gone }, r.status || 400) : json(r));
 
 /** App version the phone reports (shown in the dashboard). Short and plain only. */
+/** "2.5.1" >= "2.5"? Compares number by number; anything that isn't a plain version counts as too old. */
+export function versionAtLeast(v, min) {
+  if (!v || !/^\d+(\.\d+)*$/.test(v)) return false;
+  const a = v.split(".").map(Number), b = min.split(".").map(Number);
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const x = a[i] || 0, y = b[i] || 0;
+    if (x !== y) return x > y;
+  }
+  return true;
+}
+
 const appVersion = (req) => (req.headers.get("x-app-version") || "").replace(/[^0-9A-Za-z.\- ]/g, "").slice(0, 20) || null;
 
 export default {
@@ -1158,6 +1173,9 @@ export default {
       const body = await req.json().catch(() => null);
       const poll = String((body && body.poll) || "");
       if (poll.length < 24 || poll.length > 100) return json({ error: "Bad request." }, 400);
+      // Old app versions (MC Status before BlockPulse 2.5.1) can no longer ask for access or pick up a key.
+      if (path !== "/api/request/cancel" && !versionAtLeast(appVersion(req), MIN_REQUEST_APP))
+        return json({ error: "This version can't request access any more. Install BlockPulse from Google Play." }, 426);
       const pollHash = await sha256(poll);
       if (path === "/api/request")
         return reply(await stub(env).requestAccess(pollHash, body.name, now, appVersion(req), cleanAppId(body.appId)));
@@ -1249,6 +1267,10 @@ export default {
 
     // Owner token (MC_TRACKER_TOKEN): the chat mod on the owner's PC, and older app versions.
     if (!same(got, env.TOKEN)) return json({ error: "Wrong token." }, 401);
+    // Only the chat mod may still use the owner token. Apps never do since access requests replaced it, so anything
+    // else here is an old app version, which is no longer supported.
+    if (!(path === "/api/chat" && req.method === "POST"))
+      return json({ error: "This version is no longer supported. Install BlockPulse from Google Play." }, 426);
     if (addrs) {
       if (addrs.length > MAX_SERVERS) return json({ error: `At most ${MAX_SERVERS} servers.` }, 400);
       return reply(await stub(env).setServers(addrs));
