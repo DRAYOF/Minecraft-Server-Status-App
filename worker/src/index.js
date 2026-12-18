@@ -22,6 +22,13 @@
 //   POST   /api/request/status       -> no token: {"id","poll"} -> {"status":"pending"|"denied"} or, once approved, the
 //                                       phone's key ({"status":"approved","key",...}) exactly once. "poll" is a secret only
 //                                       that phone knows (the Worker keeps its hash), so nobody else can pick the key up.
+//   POST   /api/request/cancel       -> no token: {"id","poll"}: drops this phone's waiting request (Delete my cloud data)
+//   POST   /api/subscribe            -> no token or the phone's key: {"purchaseToken","product","appId","name"}. The tracker
+//                                       checks the Google Play subscription with Google itself; if it's paid up, the phone
+//                                       gets its key ({"key", plan:"sub", ...}). Same purchase again = same user, new key.
+//   GET    /api/plan                 -> no token: {"open"}: false when the tracker has no room for new subscribers
+//   DELETE /api/me                   -> phone: deletes this user and everything kept for them (Play's data deletion rule)
+//   GET    /privacy                  -> the privacy policy page (linked from the app and the Play listing)
 //   POST   /api/mod-code             -> phone (read/full): a one-time code (1 day) that links this user's chat mod
 //   GET    /api/me                   -> phone: its level, limits and requests used today
 //   (GET /api/sessions with ?v=<change number the phone has> also returns "access" {level, limits, settings}
@@ -46,6 +53,7 @@
 //    allowread / allowreply switches; the mod gets them with its next check-in and tells the player in chat.)
 import { connect } from "cloudflare:sockets";
 import { DurableObject } from "cloudflare:workers";
+import { checkPurchase, PRODUCT } from "./play.js";
 
 const MAX_SERVERS = 6;              // servers the owner token can ask for; default max for a "full" code
 const DEVICE_SERVERS = 2;           // default max servers for other codes (changeable per phone in the dashboard)
@@ -68,9 +76,10 @@ const DAILY_LIMIT = 100_000;        // free plan: Durable Object (and Worker) re
 const USAGE_FLUSH = 25;             // save the request count every 25 requests (or each minute) to save row writes             // refresh "last seen" times at most this often (saves row writes)
 const CHAT_MAX_BATCH = 50;          // lines per POST from the mod
 const CHAT_MAX_TEXT = 1024;         // characters per line
-const DEVICE_MAX = 20;              // invited phones at once
-const REQUEST_MAX = 30;             // access requests waiting for the owner at once (stops spam)
-const REQUEST_DAYS = 14;            // an unanswered request is dropped after this many days
+const DEVICE_MAX = 500;             // users at once (free + subscribers). Past this, nobody new gets in (Subscribe shows "Full").
+const REQUEST_MAX = 5000;           // access requests waiting at once. Every install asks by itself, so this is large.
+const REQUEST_DAYS = 14;            // a declined request is forgotten after this many days (waiting ones stay)
+const SUB_RECHECK_MS = 30 * 60_000; // a subscription past its end is asked about again at most this often
 const DEVICE_TOUCH_MS = 10 * 60_000; // refresh a phone's "last seen" at most this often (saves row writes)
 const OWNER = "owner";              // device id used for the owner's own server list
 // Letters and digits that can't be mixed up when read out (no 0/O, 1/I/L).
@@ -360,6 +369,18 @@ export class Tracker extends DurableObject {
     if (!rcols.includes("app_id")) this.sql.exec("ALTER TABLE access_requests ADD COLUMN app_id TEXT");
     const dcols11 = this.sql.exec("PRAGMA table_info(devices)").toArray().map((c) => c.name);
     if (!dcols11.includes("app_id")) this.sql.exec("ALTER TABLE devices ADD COLUMN app_id TEXT");
+    // v12: Google Play subscriptions. plan = "free" (owner gave access) or "sub" (paid). sub_token is the Play purchase
+    // token (needed to ask Google again when the paid time ends), sub_until = end of the paid time.
+    const dcols12 = this.sql.exec("PRAGMA table_info(devices)").toArray().map((c) => c.name);
+    if (!dcols12.includes("plan")) {
+      this.sql.exec("ALTER TABLE devices ADD COLUMN plan TEXT NOT NULL DEFAULT 'free'");
+      this.sql.exec("ALTER TABLE devices ADD COLUMN sub_hash TEXT");
+      this.sql.exec("ALTER TABLE devices ADD COLUMN sub_token TEXT");
+      this.sql.exec("ALTER TABLE devices ADD COLUMN sub_until INTEGER");
+      this.sql.exec("ALTER TABLE devices ADD COLUMN sub_checked INTEGER");
+    }
+    this.sql.exec("CREATE INDEX IF NOT EXISTS devices_sub ON devices(sub_hash)");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS requests_app ON access_requests(app_id)");
     // First start with v4: the servers watched so far are the owner's.
     if (!this.sql.exec("SELECT COUNT(*) AS n FROM device_servers").one().n)
       this.sql.exec("INSERT OR IGNORE INTO device_servers(device, address) SELECT ?, address FROM servers", OWNER);
@@ -430,6 +451,7 @@ export class Tracker extends DurableObject {
       name: d.name, level: d.level, maxServers: d.max_servers, dailyLimit: d.daily_limit,
       usedToday: used, paused: !!d.paused, chat: d.level !== "play", send: d.level === "full",
       ver: d.ver || 1, settings: d.push ? JSON.parse(d.push) : {}, mod: !!d.mod_hash,
+      plan: d.plan || "free", subUntil: d.plan === "sub" ? d.sub_until || 0 : null,
     };
   }
 
@@ -473,7 +495,15 @@ export class Tracker extends DurableObject {
     this.countDevice(d.id, kind, now);
     const used = this.deviceToday(d.id, now);
     if (op === "me") return Tracker.me(d, used);
+    if (op === "deleteMe") return this.removeDevice(d.id, now);
     if (d.paused) return { error: "The owner paused this access.", status: 403 };
+    // A paid user past the end of the paid time: ask Google again (renewals move the end date), at most every 30 min.
+    if (!mod && d.plan === "sub" && now > (d.sub_until || 0)) {
+      const ask = now - (d.sub_checked || 0) >= SUB_RECHECK_MS && d.sub_token;
+      if (ask) this.sql.exec("UPDATE devices SET sub_checked=? WHERE id=?", now, d.id);
+      return { error: "Your subscription has ended. Subscribe again in Settings.", status: 402,
+        recheck: ask ? { id: d.id, token: d.sub_token } : null };
+    }
     if (d.daily_limit > 0 && used > d.daily_limit)
       return { error: "This phone reached its daily request limit. It resets at midnight UTC.", status: 429 };
     // The chat mod may only post chat (needs chat access); the phone may never post chat as the mod.
@@ -559,7 +589,9 @@ export class Tracker extends DurableObject {
 
   requestAccess(pollHash, name, now, app, appId) {
     this.bump(now);
-    this.sql.exec("DELETE FROM access_requests WHERE status<>'approved' AND created < ?", now - REQUEST_DAYS * 86_400_000);
+    this.sql.exec("DELETE FROM access_requests WHERE status='denied' AND created < ?", now - REQUEST_DAYS * 86_400_000);
+    // One waiting request per App ID: asking again replaces the old one.
+    if (appId) this.sql.exec("DELETE FROM access_requests WHERE app_id=? AND status='pending'", appId);
     const open = this.sql.exec("SELECT COUNT(*) AS n FROM access_requests WHERE status='pending'").one().n;
     if (open >= REQUEST_MAX) return { error: "The tracker has too many requests waiting. Try again later.", status: 429 };
     const id = "r" + b64url(crypto.getRandomValues(new Uint8Array(9)));
@@ -589,6 +621,65 @@ export class Tracker extends DurableObject {
     this.sql.exec("DELETE FROM access_requests WHERE id=?", r.id); // the key is handed over once only
     const d = this.sql.exec("SELECT * FROM devices WHERE id=?", did).one();
     return { status: "approved", ...Tracker.me(d, 0), credits: this.credits() };
+  }
+
+  /** The phone drops its own waiting request (Delete my cloud data). */
+  cancelRequest(id, pollHash, now) {
+    this.bump(now);
+    const r = this.sql.exec("SELECT id, poll_hash FROM access_requests WHERE id=?", String(id || "")).toArray()[0];
+    if (r && r.poll_hash === pollHash) this.sql.exec("DELETE FROM access_requests WHERE id=?", r.id);
+    return { ok: true };
+  }
+
+  // ---------- Google Play subscriptions ----------
+
+  /** Room for one more user? (Subscribe is greyed out otherwise, so nobody pays for nothing.) */
+  plan(now) {
+    this.bump(now);
+    const n = this.sql.exec("SELECT COUNT(*) AS n FROM devices").one().n;
+    // Also room for a new user's servers: the free Cloudflare plan pings at most TOTAL_SERVERS servers a minute.
+    const watched = this.sql.exec("SELECT COUNT(DISTINCT address) AS n FROM device_servers").one().n;
+    return { open: n < DEVICE_MAX && watched + DEVICE_SERVERS <= TOTAL_SERVERS };
+  }
+
+  /**
+   * A purchase Google confirmed as paid up (checked by the caller). Finds the user it belongs to (same purchase,
+   * the older purchase it replaces, or the phone's current key), else makes a new user. The phone gets a new key
+   * each time (the old one stops working), so a reinstalled phone takes its subscription with it.
+   * v = {active, until, linked, test} from play.js; hashes are SHA-256 of the tokens.
+   */
+  subscribe(v, token, tokenHash, linkedHash, keyHash, currentHash, appId, name, now, app) {
+    this.bump(now);
+    if (!v.active) return { error: "This subscription isn't active. Check Google Play > Subscriptions.", status: 402 };
+    const find = (sql, ...args) => this.sql.exec(sql, ...args).toArray()[0] || null;
+    let d = find("SELECT * FROM devices WHERE sub_hash=?", tokenHash) ||
+      (linkedHash && find("SELECT * FROM devices WHERE sub_hash=?", linkedHash)) ||
+      (currentHash && find("SELECT * FROM devices WHERE key_hash=?", currentHash));
+    if (d) {
+      this.sql.exec("UPDATE devices SET plan='sub', sub_hash=?, sub_token=?, sub_until=?, sub_checked=?, key_hash=?, seen=?, " +
+        "app=COALESCE(?, app), app_id=COALESCE(?, app_id), ver=ver+1 WHERE id=?",
+        tokenHash, token, v.until, now, keyHash, now, app || null, appId || null, d.id);
+    } else {
+      if (this.sql.exec("SELECT COUNT(*) AS n FROM devices").one().n >= DEVICE_MAX)
+        return { error: "The tracker is full right now. Cancel in Google Play for a refund, or try again later.", status: 503 };
+      const did = "d" + b64url(crypto.getRandomValues(new Uint8Array(6)));
+      // Subscribers get playtime + game chat (full), on the usual number of servers. The owner can change it per user.
+      this.sql.exec("INSERT INTO devices(id, key_hash, name, level, max_servers, daily_limit, created, seen, app, app_id, " +
+        "plan, sub_hash, sub_token, sub_until, sub_checked) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        did, keyHash, String(name || "").trim().slice(0, 40) || "Phone", "full", DEVICE_SERVERS, 0, now, now, app || null,
+        appId || null, "sub", tokenHash, token, v.until, now);
+      d = { id: did };
+    }
+    if (appId) this.sql.exec("DELETE FROM access_requests WHERE app_id=? AND status<>'approved'", appId); // no need to wait any more
+    const fresh = this.sql.exec("SELECT * FROM devices WHERE id=?", d.id).one();
+    return { ok: true, ...Tracker.me(fresh, this.deviceToday(fresh.id, now)), credits: this.credits() };
+  }
+
+  /** Google answered again for a subscription past its end: renewed (new end date) or really over. */
+  renewed(id, v, now) {
+    this.bump(now);
+    if (v.active) this.sql.exec("UPDATE devices SET sub_until=?, sub_checked=?, ver=ver+1 WHERE id=? AND plan='sub'", v.until, now, id);
+    return { ok: true, active: !!v.active };
   }
 
   decideRequest(id, body, now) {
@@ -639,15 +730,14 @@ export class Tracker extends DurableObject {
       watched: [...new Set(servers.map((s) => s.address))].length,
       ownerServers: servers.filter((s) => s.device === OWNER).map((s) => s.address),
       requests: this.sql.exec(
-        "SELECT id, name, app, app_id AS appId, created, seen, status FROM access_requests WHERE status<>'denied' AND created >= ? ORDER BY created",
-        now - REQUEST_DAYS * 86_400_000).toArray(),
+        "SELECT id, name, app, app_id AS appId, created, seen, status FROM access_requests WHERE status<>'denied' ORDER BY created DESC").toArray(),
       devices: this.sql.exec("SELECT * FROM devices ORDER BY created").toArray().map((d) => {
         const per = this.deviceDays(d.id);
         const daily = days.map((day) => sum(per[day]));
         const today = per[days[6]] || {};
         return {
           id: d.id, appId: d.app_id || null, name: d.name, level: d.level, maxServers: d.max_servers, dailyLimit: d.daily_limit,
-          paused: !!d.paused, created: d.created,
+          paused: !!d.paused, created: d.created, plan: d.plan || "free", subUntil: d.plan === "sub" ? d.sub_until || 0 : null,
           hasApp: !String(d.key_hash).startsWith("none:"), seen: d.seen, app: d.app,
           hasMod: !!d.mod_hash, modSeen: d.mod_seen, modApp: d.mod_app, modToday: today.mod || 0,
           modRead: Tracker.modForce(d).read, modReply: Tracker.modForce(d).reply,
@@ -682,6 +772,11 @@ export class Tracker extends DurableObject {
       const pick = (v, old) => (v === undefined ? old : typeof v === "boolean" ? v : null);
       const next = { read: pick(body.modRead, f.read), reply: pick(body.modReply, f.reply) };
       this.sql.exec("UPDATE devices SET mod_force=? WHERE id=?", JSON.stringify(next), id);
+    }
+    // The owner can make any user free (no subscription needed any more). Making someone a subscriber only happens
+    // through a real Google Play purchase.
+    if (body.plan === "free" && d.plan !== "free") {
+      this.sql.exec("UPDATE devices SET plan='free', sub_hash=NULL, sub_token=NULL, sub_until=NULL, ver=ver+1 WHERE id=?", id);
     }
     const changed = name !== d.name || level !== d.level || max !== d.max_servers || limit !== d.daily_limit ||
       paused !== d.paused || push !== d.push;
@@ -1039,6 +1134,7 @@ export default {
     const url = new URL(req.url);
     const path = url.pathname;
     if (path === "/") return new Response("Tracker is running.\n");
+    if (path === "/privacy") return new Response(PRIVACY_HTML, { headers: { "content-type": "text/html; charset=utf-8" } });
     if (!path.startsWith("/api/")) return new Response("Not found\n", { status: 404 });
     const now = Date.now();
 
@@ -1056,19 +1152,38 @@ export default {
 
     // A new phone asking for access (no code). The owner approves it in the dashboard; only then does the phone
     // get a key, the next time it checks with its own secret "poll".
-    if ((path === "/api/request" || path === "/api/request/status") && req.method === "POST") {
+    if ((path === "/api/request" || path === "/api/request/status" || path === "/api/request/cancel") && req.method === "POST") {
       const body = await req.json().catch(() => null);
       const poll = String((body && body.poll) || "");
       if (poll.length < 24 || poll.length > 100) return json({ error: "Bad request." }, 400);
       const pollHash = await sha256(poll);
       if (path === "/api/request")
         return reply(await stub(env).requestAccess(pollHash, body.name, now, appVersion(req), cleanAppId(body.appId)));
+      if (path === "/api/request/cancel") return reply(await stub(env).cancelRequest(body.id, pollHash, now));
       const key = newDeviceKey();
       const r = await stub(env).requestStatus(body.id, pollHash, await sha256(key), now, appVersion(req));
       return r.status === "approved" ? json({ ...r, key }) : reply(r);
     }
 
     const got = bearer(req);
+
+    // Room for new subscribers? (The app greys out Subscribe when the tracker is full.)
+    if (path === "/api/plan" && req.method === "GET") return reply(await stub(env).plan(now));
+
+    // A Google Play subscription: checked with Google here, never trusted from the phone.
+    if (path === "/api/subscribe" && req.method === "POST") {
+      const body = await req.json().catch(() => null);
+      const token = String((body && body.purchaseToken) || "");
+      if (token.length < 20 || token.length > 2000) return json({ error: "Bad request." }, 400);
+      if (body.product && body.product !== PRODUCT) return json({ error: "Unknown subscription." }, 400);
+      let v;
+      try { v = await checkPurchase(env, token, now); } catch (e) { return json({ error: e.message }, e.status || 502); }
+      const key = newDeviceKey();
+      const current = got.startsWith("dk_") && got.length < 100 ? await sha256(got) : null;
+      const r = await stub(env).subscribe(v, token, await sha256(token), v.linked ? await sha256(v.linked) : null,
+        await sha256(key), current, cleanAppId(body.appId), body.name, now, appVersion(req));
+      return r.error ? reply(r) : json({ ...r, key });
+    }
 
     // Owner's dashboard app: only the ADMIN secret. It can't read sessions or chat, only manage access.
     if (path === "/api/admin" || path.startsWith("/api/admin/")) {
@@ -1102,8 +1217,18 @@ export default {
     // A phone with an access key: checked and answered in one Durable Object call.
     if (got.startsWith("dk_") && got.length < 100) {
       const hash = await sha256(got);
-      const ask = async (op, args) => reply(await stub(env).asDevice(hash, op, args, now, appVersion(req)));
+      const ask = async (op, args) => {
+        let r = await stub(env).asDevice(hash, op, args, now, appVersion(req));
+        // Paid time is over on our side: ask Google whether it renewed, then try once more.
+        if (r && r.recheck) {
+          const v = await checkPurchase(env, r.recheck.token, now).catch(() => null);
+          if (v && (await stub(env).renewed(r.recheck.id, v, now)).active)
+            r = await stub(env).asDevice(hash, op, args, now, appVersion(req));
+        }
+        return r && r.status === 402 ? json({ error: r.error, ended: true }, 402) : reply(r);
+      };
       if (path === "/api/me" && req.method === "GET") return ask("me", null);
+      if (path === "/api/me" && req.method === "DELETE") return ask("deleteMe", null);
       if (addrs) return ask("servers", addrs);
       if (path === "/api/sessions" && req.method === "GET")
         return ask("sessions", { cursor: url.searchParams.get("cursor"), ver: url.searchParams.get("v") });
@@ -1159,3 +1284,36 @@ export default {
     await s.record(results, event.scheduledTime || Date.now());
   },
 };
+
+// The privacy policy (Google Play needs a public link). Plain words, no tracking, no cookies.
+const PRIVACY_HTML = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>BlockPulse privacy policy</title>
+<style>body{font:16px/1.55 system-ui,sans-serif;max-width:680px;margin:40px auto;padding:0 20px;color:#111}h1{font-size:26px}h2{font-size:18px;margin-top:28px}</style>
+</head><body>
+<h1>BlockPulse privacy policy</h1>
+<p>Last updated: 18 December 2026.</p>
+<p>BlockPulse shows who is online on game servers you add, and can keep playtime history. BlockPulse is not an official
+Minecraft product and is not approved by or associated with Mojang or Microsoft.</p>
+<h2>On your phone</h2>
+<p>Your server list, settings, alerts and playtime history are stored on your phone only. The app contacts the servers you
+add to check who is online, and Mojang's public profile service only when you tap "Refresh name". Backups are files on
+your own phone.</p>
+<h2>Cloud tracker (optional)</h2>
+<p>When the app is first opened it sends an access request to our tracker containing the app's random App ID (for example
+MC-7K2P-QX9D), the phone's maker and model, and the app version. This lets the developer give free access to testers.
+If you subscribe or are given access, the tracker also keeps: the addresses of the servers you ask it to watch, the
+player names and play times it sees on those servers, game chat lines your own chat mod sends (newest 500), how many
+requests your app makes per day, and when it was last seen. If you subscribe, the tracker keeps your Google Play purchase
+token so it can check with Google that the subscription is paid. We never see your card or Google account details.</p>
+<h2>Who sees it</h2>
+<p>Only the developer, through a private dashboard. Data is not sold, not shared for advertising and not used for
+tracking. It is stored on Cloudflare's servers (our hosting provider). The app has no ads and no analytics.</p>
+<h2>Keeping and deleting</h2>
+<p>Play sessions are kept for up to 400 days. In the app, Settings &gt; Playtime tracker &gt; "Delete my cloud data"
+deletes your access and everything the tracker keeps about you straight away (cancel a subscription separately in
+Google Play). Uninstalling the app removes everything stored on the phone.</p>
+<h2>Children</h2>
+<p>BlockPulse is not directed at children under 13.</p>
+<h2>Contact</h2>
+<p>Questions or deletion requests: use the contact email on the BlockPulse Google Play listing.</p>
+</body></html>`;

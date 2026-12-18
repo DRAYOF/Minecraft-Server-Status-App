@@ -15,6 +15,8 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Base64
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -134,7 +136,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Android 15+ always draws apps under the status and navigation bars. Keep the bars see-through with
+        // light icons (the app is black), and pad the app below so nothing sits under a bar or the keyboard.
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
         TimeFmt.init(this)
+        Billing.start(applicationContext)
         Accent.init(this)
         Cloud.scrubOld(this)
         Tutorial.init(this)
@@ -152,7 +161,7 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = bwScheme(Accent.warning)) {
                 Surface(Modifier.fillMaxSize(), color = Black) {
                     Box(Modifier.fillMaxSize()) {
-                        App()
+                        Box(Modifier.fillMaxSize().safeDrawingPadding()) { App() }
                         TutorialOverlay() // first-run tour, shown once
                         CreditReveal() // the credits animation, drawn over everything (whole screen, bars too)
                     }
@@ -240,21 +249,14 @@ fun App() {
             title = { Text("Keep watching while the phone sleeps?") },
             text = {
                 Text(
-                    "Android pauses apps to save battery when the screen is off. Allow MC Status to run " +
-                        "unrestricted so alerts and player history keep working. You can change this later in Settings."
+                    "Android pauses apps to save battery when the screen is off. On the next screen, set BlockPulse to " +
+                        "not optimised (unrestricted) so alerts and player history keep working. You can change this later in Settings."
                 )
             },
             confirmButton = {
                 TextButton(onClick = {
                     askBattery = false
-                    runCatching {
-                        ctx.startActivity(
-                            Intent(
-                                android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                Uri.parse("package:${ctx.packageName}"),
-                            )
-                        )
-                    }
+                    runCatching { ctx.startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
                 }) { Text("Allow") }
             },
             dismissButton = { TextButton(onClick = { askBattery = false }) { Text("Not now") } },
@@ -313,14 +315,14 @@ fun App() {
         }
     }
 
-    // No access yet: ask the owner once by itself, then check for the answer every 30 s while the app is open.
+    // No access yet: ask the owner once by itself, then check for the answer every minute while the app is open.
     val reqState by AccessRequest.state
     LaunchedEffect(fg, reqState) {
         if (!fg) return@LaunchedEffect
         withContext(Dispatchers.IO) { AccessRequest.askOnce(ctx) }
         while (AccessRequest.state.value == AccessRequest.PENDING) {
             if (withContext(Dispatchers.IO) { runCatching { AccessRequest.check(ctx) }.getOrDefault(false) }) histTick++
-            delay(30_000L)
+            delay(60_000L)
         }
     }
 
@@ -771,7 +773,6 @@ fun SettingsScreen(onBack: () -> Unit) {
     fun set(n: AppSettings) { cfg = n; SettingsStore.save(ctx, n) }
     // Cloudflare-only options (Game chat, Cloud only in Battery Saver) show only once the tracker has synced.
     var cloudOn by remember { mutableStateOf(Cloud.synced(ctx)) }
-    var confirmDisconnect by remember { mutableStateOf(false) }
     var showCredits by remember { mutableStateOf(false) }
     var page by rememberSaveable { mutableStateOf<String?>(null) } // null = the settings menu
     if (showCredits) { CreditsScreen { showCredits = false }; return }
@@ -848,6 +849,10 @@ fun SettingsScreen(onBack: () -> Unit) {
         }
         if (page == null) Panel {
             MenuRow("Show tutorial again", null) { Tutorial.replay() }
+            HorizontalDivider(color = LineColor)
+            MenuRow("Privacy policy", null) {
+                runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("${Cloud.URL}/privacy"))) }
+            }
         }
         if (page == null || page == "tracker") AppIdRow()
 
@@ -924,27 +929,50 @@ fun SettingsScreen(onBack: () -> Unit) {
                 fun refresh() {
                     joined = Cloud.enabled(ctx); access = Cloud.access(ctx); cStatus = Cloud.status(ctx); cloudOn = Cloud.synced(ctx)
                 }
-                // A new phone asks the owner for access by itself; the owner approves it in the Access Dashboard.
+                // Two ways in: subscribe (Google Play), or the owner gives free access in the Access Dashboard.
+                // Every install sends its request by itself, so it's already waiting there.
                 val req by AccessRequest.state
-                LaunchedEffect(req) { refresh() } // the key arrived (or the answer changed)
+                val bBusy by Billing.busy
+                val bError by Billing.error
+                val price by Billing.price
+                val bJoined by Billing.joined
+                val activity = ctx as? Activity
+                LaunchedEffect(req, bJoined) { refresh() } // the key arrived (or the answer changed)
+                val ended = joined && Cloud.subEnded(ctx)
+                var confirmDelete by remember { mutableStateOf(false) }
+                val open by produceState(true, joined) { value = withContext(Dispatchers.IO) { Cloud.openForSubscribers() } }
+                @Composable
+                fun SubscribeButton() {
+                    Button(
+                        onClick = { activity?.let { Billing.subscribe(it) } },
+                        enabled = !bBusy && open && activity != null, modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(when {
+                            bBusy -> "Connecting…"
+                            !open -> "Full right now"
+                            price != null -> "Subscribe · $price"
+                            else -> "Subscribe"
+                        })
+                    }
+                    if (Billing.pending.value) {
+                        Spacer(Modifier.height(Gap.Line))
+                        Text("Payment pending", style = MaterialTheme.typography.bodySmall, color = Dim)
+                    }
+                    bError?.let {
+                        Spacer(Modifier.height(Gap.Line))
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
+                }
                 if (!joined) {
+                    SubscribeButton()
+                    Spacer(Modifier.height(Gap.Block))
                     when (req) {
-                        AccessRequest.PENDING -> {
-                            Row(Modifier.fillMaxWidth().height(Gap.Row), verticalAlignment = Alignment.CenterVertically) {
-                                Text("Waiting for approval", Modifier.weight(1f).padding(end = Gap.Block))
-                                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Accent.color)
-                            }
-                            OutlinedButton(
-                                onClick = { AccessRequest.cancel(ctx) }, modifier = Modifier.fillMaxWidth(),
-                                border = BorderStroke(1.dp, LineColor),
-                            ) { Text("Cancel request") }
+                        AccessRequest.PENDING -> Row(Modifier.fillMaxWidth().height(Gap.Row), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Free access requested", Modifier.weight(1f).padding(end = Gap.Block), color = Dim)
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Accent.color)
                         }
                         else -> {
-                            if (req == AccessRequest.DENIED) {
-                                Text("Request declined", color = Dim)
-                                Spacer(Modifier.height(Gap.Block))
-                            }
-                            Button(
+                            OutlinedButton(
                                 onClick = {
                                     cBusy = true; cError = null
                                     scope.launch {
@@ -953,8 +981,8 @@ fun SettingsScreen(onBack: () -> Unit) {
                                         cBusy = false
                                     }
                                 },
-                                enabled = !cBusy, modifier = Modifier.fillMaxWidth(),
-                            ) { Text(if (cBusy) "Sending…" else if (req == AccessRequest.DENIED) "Ask again" else "Request access") }
+                                enabled = !cBusy, modifier = Modifier.fillMaxWidth(), border = BorderStroke(1.dp, LineColor),
+                            ) { Text(if (cBusy) "Sending…" else "Request free access") }
                             cError?.let {
                                 Spacer(Modifier.height(Gap.Line))
                                 Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
@@ -964,13 +992,20 @@ fun SettingsScreen(onBack: () -> Unit) {
                 } else {
                     val a = access
                     Row(Modifier.fillMaxWidth().height(Gap.Row), verticalAlignment = Alignment.CenterVertically) {
-                        Text(if (a?.paused == true) "Paused" else "Connected", Modifier.weight(1f).padding(end = Gap.Block))
+                        Text(
+                            when { ended -> "Subscription ended"; a?.paused == true -> "Paused"; else -> "Connected" },
+                            Modifier.weight(1f).padding(end = Gap.Block),
+                        )
                         if (a != null) Text(
                             a.label, color = Accent.color, style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.border(1.dp, Accent.color, RoundedCornerShape(50)).padding(horizontal = 10.dp, vertical = 3.dp),
                         )
                     }
                     if (a != null) {
+                        Row(Modifier.fillMaxWidth().height(Gap.Row), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Plan", Modifier.weight(1f))
+                            Text(if (a.plan == "sub") "Subscription" else "Free", color = Dim)
+                        }
                         val used = ServerStore.load(ctx).filter { it.record && !it.isBedrock }.map { Cloud.key(it.address) }.distinct().size
                         Row(Modifier.fillMaxWidth().height(Gap.Row), verticalAlignment = Alignment.CenterVertically) {
                             Text("Servers", Modifier.weight(1f))
@@ -984,6 +1019,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                         }
                     }
                     Spacer(Modifier.height(Gap.Item))
+                    if (ended) { SubscribeButton(); Spacer(Modifier.height(Gap.Item)) }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Gap.Item)) {
                         Button(
                             onClick = {
@@ -996,21 +1032,48 @@ fun SettingsScreen(onBack: () -> Unit) {
                             },
                             enabled = !cBusy, modifier = Modifier.weight(1f),
                         ) { Text(if (cBusy) "Syncing…" else "Sync now") }
-                        OutlinedButton(
-                            onClick = { confirmDisconnect = true },
-                            enabled = !cBusy, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, LineColor),
-                        ) { Text("Disconnect") }
+                        if (a?.plan == "sub") OutlinedButton(
+                            onClick = { runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Billing.manageUrl(ctx)))) } },
+                            modifier = Modifier.weight(1f), border = BorderStroke(1.dp, LineColor),
+                        ) { Text("Manage plan") }
                     }
-                    if (confirmDisconnect) AlertDialog(
-                        onDismissRequest = { confirmDisconnect = false },
-                        title = { Text("Disconnect?") },
-                        text = { Text("You'll need to ask for access again. Saved history stays.") },
-                        confirmButton = {
-                            TextButton(onClick = { Cloud.disconnect(ctx); confirmDisconnect = false; refresh() }) { Text("Disconnect") }
-                        },
-                        dismissButton = { TextButton(onClick = { confirmDisconnect = false }) { Text("Cancel") } },
-                    )
                 }
+                // Play requires a way to delete the data kept online. History saved on the phone stays.
+                if (joined || req == AccessRequest.PENDING) {
+                    Spacer(Modifier.height(Gap.Item))
+                    OutlinedButton(
+                        onClick = { confirmDelete = true }, enabled = !cBusy, modifier = Modifier.fillMaxWidth(),
+                        border = BorderStroke(1.dp, LineColor),
+                    ) { Text("Delete my cloud data") }
+                    if (joined) cError?.let {
+                        Spacer(Modifier.height(Gap.Line))
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                if (confirmDelete) AlertDialog(
+                    onDismissRequest = { confirmDelete = false },
+                    containerColor = PanelColor, titleContentColor = White, textContentColor = White,
+                    title = { Text("Delete cloud data?") },
+                    text = {
+                        Text(
+                            "Removes this phone's access and everything the tracker keeps for it. History on this phone stays." +
+                                if (access?.plan == "sub") " Cancel the subscription in Google Play too." else ""
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            confirmDelete = false; cBusy = true
+                            scope.launch {
+                                val r = withContext(Dispatchers.IO) { runCatching { Cloud.deleteCloudData(ctx) } }
+                                cBusy = false
+                                r.onSuccess { toast("Cloud data deleted") }
+                                    .onFailure { e -> cError = if (e is Exception) Cloud.explain(e) else e.toString() }
+                                refresh()
+                            }
+                        }) { Text("Delete") }
+                    },
+                    dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
+                )
                 if (cStatus.isNotBlank()) {
                     Spacer(Modifier.height(Gap.Item))
                     Text(cStatus, style = MaterialTheme.typography.bodySmall, color = Dim)
@@ -1107,12 +1170,9 @@ fun SettingsScreen(onBack: () -> Unit) {
             Panel {
                 PanelTitle("Background restrictions")
                 StatusRow("Unrestricted use", unrestricted) {
-                    val i = Intent(
-                        android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                        Uri.parse("package:${ctx.packageName}"),
-                    )
-                    runCatching { launcher.launch(i) }.onFailure {
-                        runCatching { launcher.launch(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+                    // The system list of apps (Play only allows the one-tap "Allow" prompt for a few kinds of app).
+                    runCatching { launcher.launch(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }.onFailure {
+                        runCatching { launcher.launch(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}"))) }
                     }
                 }
                 if (Build.VERSION.SDK_INT >= 31) StatusRow("On-time checks", exact) {

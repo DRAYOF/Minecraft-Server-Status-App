@@ -102,11 +102,11 @@ class BootReceiver : BroadcastReceiver() {
 fun oemBatteryTip(): String? {
     val m = Build.MANUFACTURER.lowercase()
     return when {
-        "samsung" in m -> "Samsung: Settings > Apps > MC Status > Battery > Unrestricted. Then in Settings > Battery > Background usage limits, make sure MC Status is not under Sleeping or Deep sleeping apps."
-        "xiaomi" in m || "redmi" in m || "poco" in m -> "Xiaomi: App info > Battery saver > No restrictions, and turn on Autostart. In Recents, pull down on MC Status to lock it."
+        "samsung" in m -> "Samsung: Settings > Apps > BlockPulse > Battery > Unrestricted. Then in Settings > Battery > Background usage limits, make sure BlockPulse is not under Sleeping or Deep sleeping apps."
+        "xiaomi" in m || "redmi" in m || "poco" in m -> "Xiaomi: App info > Battery saver > No restrictions, and turn on Autostart. In Recents, pull down on BlockPulse to lock it."
         "oneplus" in m || "oppo" in m || "realme" in m -> "${Build.MANUFACTURER}: App info > Battery usage > Allow background activity, and turn on Allow auto launch."
-        "huawei" in m || "honor" in m -> "${Build.MANUFACTURER}: Settings > Battery > App launch > MC Status > Manage manually, with all three switches on."
-        "vivo" in m || "iqoo" in m -> "vivo: Settings > Battery > Background power consumption > MC Status > Allow."
+        "huawei" in m || "honor" in m -> "${Build.MANUFACTURER}: Settings > Battery > App launch > BlockPulse > Manage manually, with all three switches on."
+        "vivo" in m || "iqoo" in m -> "vivo: Settings > Battery > Background power consumption > BlockPulse > Allow."
         "google" in m -> null // stock Android: the switches above are enough
         else -> null
     }

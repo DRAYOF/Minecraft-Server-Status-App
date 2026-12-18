@@ -5,8 +5,9 @@ import androidx.compose.runtime.mutableStateOf
 import org.json.JSONObject
 
 /**
- * No codes to type: a new phone asks the tracker for access by itself, the owner approves (or denies) it in the
- * Access Dashboard, and only then does the phone get its key, the next time it checks.
+ * No codes to type: every new install asks the tracker for access by itself (with its App ID), so it shows up in the
+ * Access Dashboard, where the owner can search for it and give it free access (e.g. testers). Everyone else gets access
+ * by subscribing ([Billing]). Approved phones get their key the next time they check.
  *
  * The phone makes a random secret ("poll", kept in the Vault); the tracker keeps only its hash, so only this
  * phone can pick up the key. Checking happens only while the app is open.
@@ -80,6 +81,18 @@ object AccessRequest {
 
     /** Stops waiting (the request stays on the dashboard until it's answered or expires). */
     fun cancel(ctx: Context) = clear(ctx)
+
+    /** Deletes this phone's waiting request on the tracker too (Delete my cloud data). Best effort. */
+    fun forget(ctx: Context) {
+        val id = prefs(ctx).getString("id", null)
+        if (id != null) runCatching {
+            Cloud.call("POST", "${Cloud.URL}/api/request/cancel", "",
+                JSONObject().put("id", id).put("poll", Vault.get(ctx, POLL)).toString())
+        }
+        clear(ctx)
+        // Asked once already: don't send a new request by itself after the user deleted their data.
+        prefs(ctx).edit().putBoolean("asked", true).apply()
+    }
 
     private fun clear(ctx: Context) {
         Vault.put(ctx, POLL, null)

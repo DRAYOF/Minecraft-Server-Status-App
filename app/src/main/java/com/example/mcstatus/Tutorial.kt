@@ -155,7 +155,7 @@ private fun ArtAlerts() {
             color = Color(0xFF1C1C1C), border = BorderStroke(1.dp, Color(0xFF2E2E2E)),
         ) {
             Column(Modifier.padding(horizontal = Gap.Card, vertical = Gap.Block)) {
-                Text("MC Status", fontSize = 11.sp, color = Dim)
+                Text("BlockPulse", fontSize = 11.sp, color = Dim)
                 Text("Alex joined My server", fontSize = 14.sp)
             }
         }

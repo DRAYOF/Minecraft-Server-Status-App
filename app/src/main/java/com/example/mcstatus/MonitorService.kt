@@ -226,7 +226,7 @@ class MonitorService : Service() {
     /** Android requires a notification for background watching; this one is silent, minimized, and generic. */
     private fun ongoing(text: String = "Alerts on") = Notification.Builder(this, "monitor_min")
         .setSmallIcon(R.drawable.ic_notification)
-        .setContentTitle("MC Status")
+        .setContentTitle("BlockPulse")
         .setContentText(text)
         .setContentIntent(open())
         .setOngoing(true)

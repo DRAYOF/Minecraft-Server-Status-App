@@ -12,7 +12,7 @@ jobs:
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
-        with: { gradle-version: "8.9" }
+        with: { gradle-version: "8.14.3" }
       # Use the same signing key every time so new versions install over old ones.
       - name: Load signing key
         env:
@@ -25,21 +25,28 @@ jobs:
           fi
           echo "$KEYSTORE_BASE64" | tr -d ' \r\n' | base64 -d > "$RUNNER_TEMP/mcstatus.jks"
           echo "MC_KEYSTORE_PATH=$RUNNER_TEMP/mcstatus.jks" >> "$GITHUB_ENV"
-      - run: gradle assembleDebug
+      # APK for sideloading + the bundle (.aab) you upload to Google Play. Both signed with the same key.
+      - run: gradle assembleRelease bundleRelease
         env:
           MC_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-      # Name the APK and the artifact after the app version, e.g. MC-Status-App-v2.2.apk
-      - name: Name APK with version
+      # Name the files and artifacts after the app version, e.g. BlockPulse-v2.6.apk / BlockPulse-Play-v2.6.aab
+      - name: Name files with version
         run: |
           V=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' app/app.gradle.kts)
           [ -n "$V" ] || { echo "::error::Couldn't read versionName from app/app.gradle.kts"; exit 1; }
           mkdir -p out
-          mv app/build/outputs/apk/debug/*.apk "out/MC-Status-App-v$V.apk"
+          mv app/build/outputs/apk/release/*.apk "out/BlockPulse-v$V.apk"
+          mv app/build/outputs/bundle/release/*.aab "out/BlockPulse-Play-v$V.aab"
           echo "APP_VERSION=$V" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
-          name: MC-Status-App-v${{ env.APP_VERSION }}
-          path: out/MC-Status-App-v${{ env.APP_VERSION }}.apk
+          name: BlockPulse-v${{ env.APP_VERSION }}
+          path: out/BlockPulse-v${{ env.APP_VERSION }}.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BlockPulse-Play-v${{ env.APP_VERSION }}
+          path: out/BlockPulse-Play-v${{ env.APP_VERSION }}.aab
           if-no-files-found: error
       # Remove the decoded signing key from the runner, even if the build failed.
       - name: Remove signing key

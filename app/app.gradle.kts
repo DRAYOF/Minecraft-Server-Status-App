@@ -1,3 +1,5 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -5,11 +7,14 @@ plugins {
 }
 android {
     namespace = "com.example.mcstatus"
-    compileSdk = 34
+    compileSdk = 36
     defaultConfig {
-        applicationId = "com.example.mcstatus"
+        // The Play Store ID. It can never change once the app is on Google Play.
+        // (namespace above stays com.example.mcstatus: it only names the code package, users never see it.)
+        applicationId = "com.drayof.blockpulse"
         minSdk = 24
-        targetSdk = 34
+        // Google Play needs Android 16 (API 36) for new apps and updates since 31 Aug 2026.
+        targetSdk = 36
         // Raise versionCode for every new version: Android only installs an update over the
         // old app when the number is the same or higher.
         versionCode = 35
@@ -18,31 +23,39 @@ android {
     // Every build must be signed with the SAME key, or Android refuses to install it over the
     // old version (you'd have to uninstall and lose data). The "Build APK" workflow supplies the
     // key from the KEYSTORE_BASE64 / KEYSTORE_PASSWORD repository secrets. See README.
+    // The same key also signs the Play Store bundle (.aab): Google calls it the "upload key".
     signingConfigs {
-        getByName("debug") {
-            val ks = System.getenv("MC_KEYSTORE_PATH")
-            if (!ks.isNullOrBlank()) {
-                storeFile = file(ks)
-                storeType = "pkcs12"
-                storePassword = System.getenv("MC_KEYSTORE_PASSWORD")
-                keyAlias = "mcstatus"
-                keyPassword = System.getenv("MC_KEYSTORE_PASSWORD")
-            }
+        val ks = System.getenv("MC_KEYSTORE_PATH")
+        fun com.android.build.api.dsl.ApkSigningConfig.useOurKey() {
+            storeFile = file(ks!!)
+            storeType = "pkcs12"
+            storePassword = System.getenv("MC_KEYSTORE_PASSWORD")
+            keyAlias = "mcstatus"
+            keyPassword = System.getenv("MC_KEYSTORE_PASSWORD")
         }
+        getByName("debug") { if (!ks.isNullOrBlank()) useOurKey() }
+        create("upload") { if (!ks.isNullOrBlank()) useOurKey() }
     }
     buildTypes {
-        // The app ships as the "debug" build (signed with our own key above). Turning off the
-        // debuggable flag lets Android run it at full speed, so animations hold a steady frame rate.
+        // Local test builds. Not debuggable, so Android runs it at full speed (smooth animations).
         getByName("debug") { isDebuggable = false }
+        // What ships: the Play Store bundle (bundleRelease) and the APK for sideloading (assembleRelease).
+        // No code shrinking, so nothing that's looked up by name (JSON keys, Compose) can break.
+        getByName("release") {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("upload")
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true; buildConfig = true }
 }
+kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_17) } }
 dependencies {
+    // Google Play Billing: the monthly cloud subscription.
+    implementation("com.android.billingclient:billing:9.2.1")
     implementation(platform("androidx.compose:compose-bom:2024.09.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
