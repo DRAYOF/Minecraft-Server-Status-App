@@ -20,6 +20,12 @@ object AccessRequest {
     /** Compose state, so Settings updates as soon as the answer comes in. */
     val state = mutableStateOf(NONE)
 
+    /**
+     * True until the user has answered the first-run notice. Nothing is sent before they tap Allow
+     * (Google Play's prominent disclosure rule and Singapore's PDPA consent / notification obligations).
+     */
+    val askConsent = mutableStateOf(false)
+
     private const val POLL = "req_poll"
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("access_req", 0)
 
@@ -31,6 +37,15 @@ object AccessRequest {
             p.getBoolean("denied", false) -> DENIED
             else -> NONE
         }
+        askConsent.value = !Cloud.enabled(ctx) && !p.getBoolean("asked", false) && !p.contains("consent")
+    }
+
+    /** The user's answer to the first-run notice. Allow sends the request now; Not now sends nothing. */
+    fun consent(ctx: Context, yes: Boolean) {
+        val app = ctx.applicationContext
+        prefs(app).edit().putBoolean("consent", yes).apply { if (!yes) putBoolean("asked", true) }.apply()
+        askConsent.value = false
+        if (yes) Thread { runCatching { ask(app) } }.start()
     }
 
     private fun name() = listOf(android.os.Build.MANUFACTURER, android.os.Build.MODEL).filter { it.isNotBlank() }
@@ -38,6 +53,7 @@ object AccessRequest {
 
     /** Sends a request to the owner. Throws with a plain-English message. */
     fun ask(ctx: Context) {
+        prefs(ctx).edit().putBoolean("consent", true).apply() // tapping Request is the user's own choice
         val poll = "p_" + java.util.UUID.randomUUID().toString().replace("-", "") +
             java.util.UUID.randomUUID().toString().replace("-", "")
         val r = JSONObject(Cloud.call("POST", "${Cloud.URL}/api/request", "",
@@ -50,6 +66,7 @@ object AccessRequest {
     /** First start: ask once by itself, so a new user never has to type anything. */
     fun askOnce(ctx: Context) {
         if (Cloud.enabled(ctx) || prefs(ctx).getBoolean("asked", false)) return
+        if (!prefs(ctx).getBoolean("consent", false)) return // only after Allow on the first-run notice
         runCatching { ask(ctx) }
     }
 

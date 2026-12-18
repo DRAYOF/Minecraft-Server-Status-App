@@ -326,6 +326,27 @@ fun App() {
         }
     }
 
+    // First-run notice: says exactly what the access request sends, before anything is sent. It stays until the
+    // user picks (tapping outside doesn't count as a yes). Shown after the tutorial.
+    if (AccessRequest.askConsent.value && !Tutorial.showing.value) {
+        AlertDialog(
+            onDismissRequest = {},
+            properties = androidx.compose.ui.window.DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false),
+            containerColor = PanelColor, titleContentColor = White, textContentColor = White,
+            title = { Text("Ask for cloud access?") },
+            text = {
+                Text(
+                    "BlockPulse will send the developer this phone's App ID (${AppId.get(ctx)}), its maker and model, " +
+                        "and the app version. It is used only to show your request in the developer's dashboard, so they " +
+                        "can give you free access. Nothing else leaves the phone. You can delete it any time in " +
+                        "Settings > Playtime tracker. Subscribing doesn't need this."
+                )
+            },
+            confirmButton = { TextButton(onClick = { AccessRequest.consent(ctx, true) }) { Text("Allow") } },
+            dismissButton = { TextButton(onClick = { AccessRequest.consent(ctx, false) }) { Text("Not now") } },
+        )
+    }
+
     // Download sessions from the cloud tracker (if set up) while the app is open.
     LaunchedEffect(fg, selectedId) {
         if (!fg) return@LaunchedEffect

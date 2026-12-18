@@ -78,7 +78,8 @@ const CHAT_MAX_BATCH = 50;          // lines per POST from the mod
 const CHAT_MAX_TEXT = 1024;         // characters per line
 const DEVICE_MAX = 500;             // users at once (free + subscribers). Past this, nobody new gets in (Subscribe shows "Full").
 const REQUEST_MAX = 5000;           // access requests waiting at once. Every install asks by itself, so this is large.
-const REQUEST_DAYS = 14;            // a declined request is forgotten after this many days (waiting ones stay)
+const REQUEST_DAYS = 14;            // a declined request is forgotten after this many days
+const REQUEST_IDLE_DAYS = 180;      // a waiting request whose app hasn't checked in this long is deleted (PDPA retention)
 const SUB_RECHECK_MS = 30 * 60_000; // a subscription past its end is asked about again at most this often
 const DEVICE_TOUCH_MS = 10 * 60_000; // refresh a phone's "last seen" at most this often (saves row writes)
 const OWNER = "owner";              // device id used for the owner's own server list
@@ -590,6 +591,7 @@ export class Tracker extends DurableObject {
   requestAccess(pollHash, name, now, app, appId) {
     this.bump(now);
     this.sql.exec("DELETE FROM access_requests WHERE status='denied' AND created < ?", now - REQUEST_DAYS * 86_400_000);
+    this.sql.exec("DELETE FROM access_requests WHERE status='pending' AND COALESCE(seen, created) < ?", now - REQUEST_IDLE_DAYS * 86_400_000);
     // One waiting request per App ID: asking again replaces the old one.
     if (appId) this.sql.exec("DELETE FROM access_requests WHERE app_id=? AND status='pending'", appId);
     const open = this.sql.exec("SELECT COUNT(*) AS n FROM access_requests WHERE status='pending'").one().n;
@@ -1134,7 +1136,7 @@ export default {
     const url = new URL(req.url);
     const path = url.pathname;
     if (path === "/") return new Response("Tracker is running.\n");
-    if (path === "/privacy") return new Response(PRIVACY_HTML, { headers: { "content-type": "text/html; charset=utf-8" } });
+    if (path === "/privacy") return new Response(privacyHtml(env), { headers: { "content-type": "text/html; charset=utf-8" } });
     if (!path.startsWith("/api/")) return new Response("Not found\n", { status: 404 });
     const now = Date.now();
 
@@ -1286,34 +1288,65 @@ export default {
 };
 
 // The privacy policy (Google Play needs a public link). Plain words, no tracking, no cookies.
-const PRIVACY_HTML = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+// DEVELOPER_NAME and CONTACT_EMAIL are Worker secrets set by the deploy workflow from GitHub secrets of the same
+// name (kept out of git history): Play needs the developer named on the store
+// listing and a privacy contact, and Singapore's PDPA needs the Data Protection Officer's business contact published.
+const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+function privacyHtml(env) {
+  const who = esc(env.DEVELOPER_NAME || "The BlockPulse developer");
+  const mail = env.CONTACT_EMAIL ? `<a href="mailto:${esc(env.CONTACT_EMAIL)}">${esc(env.CONTACT_EMAIL)}</a>`
+    : "the contact email on the BlockPulse Google Play listing";
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>BlockPulse privacy policy</title>
 <style>body{font:16px/1.55 system-ui,sans-serif;max-width:680px;margin:40px auto;padding:0 20px;color:#111}h1{font-size:26px}h2{font-size:18px;margin-top:28px}</style>
 </head><body>
 <h1>BlockPulse privacy policy</h1>
-<p>Last updated: 18 December 2026.</p>
+<p>Last updated: 18 December 2026. BlockPulse is made by ${who} ("we"), based in Singapore. We follow Singapore's
+Personal Data Protection Act 2012 (PDPA) and Google Play's User Data policy.</p>
 <p>BlockPulse shows who is online on game servers you add, and can keep playtime history. BlockPulse is not an official
 Minecraft product and is not approved by or associated with Mojang or Microsoft.</p>
 <h2>On your phone</h2>
 <p>Your server list, settings, alerts and playtime history are stored on your phone only. The app contacts the servers you
 add to check who is online, and Mojang's public profile service only when you tap "Refresh name". Backups are files on
-your own phone.</p>
-<h2>Cloud tracker (optional)</h2>
-<p>When the app is first opened it sends an access request to our tracker containing the app's random App ID (for example
-MC-7K2P-QX9D), the phone's maker and model, and the app version. This lets the developer give free access to testers.
-If you subscribe or are given access, the tracker also keeps: the addresses of the servers you ask it to watch, the
-player names and play times it sees on those servers, game chat lines your own chat mod sends (newest 500), how many
-requests your app makes per day, and when it was last seen. If you subscribe, the tracker keeps your Google Play purchase
-token so it can check with Google that the subscription is paid. We never see your card or Google account details.</p>
-<h2>Who sees it</h2>
-<p>Only the developer, through a private dashboard. Data is not sold, not shared for advertising and not used for
-tracking. It is stored on Cloudflare's servers (our hosting provider). The app has no ads and no analytics.</p>
-<h2>Keeping and deleting</h2>
-<p>Play sessions are kept for up to 400 days. In the app, Settings &gt; Playtime tracker &gt; "Delete my cloud data"
-deletes your access and everything the tracker keeps about you straight away (cancel a subscription separately in
-Google Play). Uninstalling the app removes everything stored on the phone.</p>
+your own phone. The app has no ads, no analytics and no tracking.</p>
+<h2>What the cloud tracker receives, and why</h2>
+<ul>
+<li><b>Access request</b> (only after you tap Allow or Request free access): the app's random App ID (for example
+MC-7K2P-QX9D), the phone's maker and model, and the app version. Purpose: to show your request to the developer, who
+may give you free access.</li>
+<li><b>Subscription</b> (only if you subscribe): your Google Play purchase token and the same App ID, maker and model.
+Purpose: to check with Google that the subscription is paid. We never see your card or Google account details.</li>
+<li><b>While you have access</b>: the addresses of the servers you ask the tracker to watch, the player names and play
+times it sees on them, how many requests your app makes per day, and when it was last seen. Purpose: to record playtime
+and to keep the service within its limits.</li>
+<li><b>Game chat</b> (only if you link the optional chat mod): chat lines your own mod sends (newest 500 kept). The
+developer can read your game chat in the dashboard and send a message through your mod; your mod shows you a note in
+game each time, and your mod settings decide whether chat is shared and whether replies are sent.</li>
+</ul>
+<h2>Who sees it, and where it is stored</h2>
+<p>Only the developer, through a private dashboard protected by a password. Data is never sold, never used for
+advertising and never shared with anyone else, except our hosting provider Cloudflare, which stores it on our behalf and
+may keep it in data centres outside Singapore. We rely on Cloudflare's data processing terms, which give protection
+comparable to the PDPA. All connections use HTTPS.</p>
+<h2>How long we keep it</h2>
+<ul>
+<li>Play sessions: up to 400 days.</li>
+<li>Daily request counts: 30 days.</li>
+<li>A waiting access request: until it is answered, or 180 days after your app last checked in. A declined request: 14 days.</li>
+<li>Your access record (and purchase token): until you delete it, or the developer removes it.</li>
+</ul>
+<h2>Your choices</h2>
+<p>You can say Not now to the access request. In the app, Settings &gt; Playtime tracker &gt; "Delete my cloud data"
+deletes your access and everything the tracker keeps about you straight away; this also withdraws your consent. Cancel a
+subscription separately in Google Play. Uninstalling the app removes everything on the phone. You can also email us to ask
+what data we hold about you, to correct it, or to delete it; we reply within 30 days.</p>
+<h2>Security and data breaches</h2>
+<p>Access keys are stored encrypted on your phone and only as one-way hashes on the tracker. If a data breach is likely to
+cause significant harm, we will tell Singapore's Personal Data Protection Commission within 3 days of confirming it, and
+tell affected users.</p>
 <h2>Children</h2>
-<p>BlockPulse is not directed at children under 13.</p>
-<h2>Contact</h2>
-<p>Questions or deletion requests: use the contact email on the BlockPulse Google Play listing.</p>
+<p>BlockPulse is not directed at children under 13, and we do not knowingly collect their data.</p>
+<h2>Contact and Data Protection Officer</h2>
+<p>Questions, access or deletion requests: ${mail}. This is also the contact for our Data Protection Officer.</p>
 </body></html>`;
+}
